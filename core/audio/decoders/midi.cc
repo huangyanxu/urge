@@ -25,11 +25,100 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
 
 namespace urge::audioformat {
 namespace {
+std::atomic<float> g_midi_gain_db{0.0f};
+std::atomic<float> g_midi_linear_gain{1.0f};
+std::atomic<bool> g_midi_reverb{false};
+
+// Lightweight stereo Schroeder/Freeverb-inspired room reverb for 48 kHz MIDI.
+class StereoReverb {
+ public:
+  StereoReverb() { Reset(); }
+
+  void Reset() {
+    for (auto& c : combs_l_) c.Reset();
+    for (auto& c : combs_r_) c.Reset();
+    for (auto& a : allpass_l_) a.Reset();
+    for (auto& a : allpass_r_) a.Reset();
+  }
+
+  void Process(float* interleaved, size_t frames) {
+    constexpr float kDry = 0.86f;
+    constexpr float kWet = 0.22f;
+    for (size_t i = 0; i < frames; ++i) {
+      const float in_l = interleaved[2 * i];
+      const float in_r = interleaved[2 * i + 1];
+      const float mono = (in_l + in_r) * 0.5f;
+
+      float wet_l = 0.0f;
+      float wet_r = 0.0f;
+      for (auto& c : combs_l_) wet_l += c.Process(mono);
+      for (auto& c : combs_r_) wet_r += c.Process(mono);
+      wet_l *= 0.25f;
+      wet_r *= 0.25f;
+
+      for (auto& a : allpass_l_) wet_l = a.Process(wet_l);
+      for (auto& a : allpass_r_) wet_r = a.Process(wet_r);
+
+      interleaved[2 * i] = in_l * kDry + wet_l * kWet;
+      interleaved[2 * i + 1] = in_r * kDry + wet_r * kWet;
+    }
+  }
+
+ private:
+  struct Comb {
+    std::vector<float> buf;
+    size_t idx = 0;
+    float store = 0.0f;
+
+    explicit Comb(size_t len) : buf(len, 0.0f) {}
+    void Reset() {
+      std::fill(buf.begin(), buf.end(), 0.0f);
+      idx = 0;
+      store = 0.0f;
+    }
+    float Process(float input) {
+      constexpr float kFeedback = 0.76f;
+      constexpr float kDamp = 0.38f;
+      float out = buf[idx];
+      if (std::abs(out) < 1e-20f) out = 0.0f;
+      store = out * (1.0f - kDamp) + store * kDamp;
+      if (std::abs(store) < 1e-20f) store = 0.0f;
+      buf[idx] = input + store * kFeedback;
+      if (++idx >= buf.size()) idx = 0;
+      return out;
+    }
+  };
+
+  struct Allpass {
+    std::vector<float> buf;
+    size_t idx = 0;
+
+    explicit Allpass(size_t len) : buf(len, 0.0f) {}
+    void Reset() {
+      std::fill(buf.begin(), buf.end(), 0.0f);
+      idx = 0;
+    }
+    float Process(float input) {
+      float bufout = buf[idx];
+      if (std::abs(bufout) < 1e-20f) bufout = 0.0f;
+      float out = -input + bufout;
+      buf[idx] = input + bufout * 0.5f;
+      if (++idx >= buf.size()) idx = 0;
+      return out;
+    }
+  };
+
+  std::array<Comb, 4> combs_l_{Comb(1213), Comb(1297), Comb(1399), Comb(1483)};
+  std::array<Comb, 4> combs_r_{Comb(1236), Comb(1320), Comb(1422), Comb(1506)};
+  std::array<Allpass, 2> allpass_l_{Allpass(241), Allpass(607)};
+  std::array<Allpass, 2> allpass_r_{Allpass(264), Allpass(630)};
+};
 constexpr uint32_t kRate = 48000;
 constexpr size_t kMaxEvents = 1000000;
 constexpr uint64_t kMaxFrames = uint64_t(kRate) * 60 * 60 * 24;
@@ -514,12 +603,23 @@ class MIDI final : public Decoder {
       done += amount;
       cursor_ += amount;
     }
+    if (out && done > 0) {
+      if (g_midi_reverb.load(std::memory_order_relaxed))
+        reverb_.Process(out, done);
+      const float gain = g_midi_linear_gain.load(std::memory_order_relaxed);
+      if (std::abs(gain - 1.0f) > 0.001f) {
+        const size_t samples = done * 2;
+        for (size_t i = 0; i < samples; ++i)
+          out[i] *= gain;
+      }
+    }
     return done;
   }
   bool Seek(uint64_t frame) override {
     if (frame > Length())
       return false;
     synth_.Reset();
+    reverb_.Reset();
     cursor_ = 0;
     event_ = 0;
     ended_ = false;
@@ -534,6 +634,7 @@ class MIDI final : public Decoder {
 
  private:
   Synth synth_;
+  StereoReverb reverb_;
   std::vector<Event> events_;
   size_t event_ = 0;
   uint64_t cursor_ = 0, end_ = 0, loop_ = 0;
@@ -557,5 +658,24 @@ std::unique_ptr<Decoder> OpenMIDI(Bytes bytes,
     return {};
   }
   return midi;
+}
+
+void SetMIDIGainDb(float db) {
+  const float clamped = std::clamp(db, -12.0f, 12.0f);
+  g_midi_gain_db.store(clamped, std::memory_order_relaxed);
+  g_midi_linear_gain.store(std::pow(10.0f, clamped / 20.0f),
+                           std::memory_order_relaxed);
+}
+
+float GetMIDIGainDb() {
+  return g_midi_gain_db.load(std::memory_order_relaxed);
+}
+
+void SetMIDIReverb(bool enabled) {
+  g_midi_reverb.store(enabled, std::memory_order_relaxed);
+}
+
+bool GetMIDIReverb() {
+  return g_midi_reverb.load(std::memory_order_relaxed);
 }
 }  // namespace urge::audioformat

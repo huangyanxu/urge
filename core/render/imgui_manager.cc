@@ -30,8 +30,11 @@
 #include <string>
 #include <utility>
 
+#include "SDL3/SDL_clipboard.h"
 #include "SDL3/SDL_keyboard.h"
 #include "SDL3/SDL_misc.h"
+#include "SDL3/SDL_stdinc.h"
+#include "SDL3/SDL_timer.h"
 
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
@@ -41,14 +44,22 @@
 #include "core/common/logger.h"
 #include "core/font/font_context.h"
 #include "core/graphics/graphics.h"
+#include "core/graphics/upscaler.h"
 #include "core/input/input.h"
 #include "core/render/device.h"
 #include "core/render/render_stats.h"
+#include "core/render/toolbox_bridge.h"
 #include "core/system/config.h"
 #include "core/system/system_info.h"
 
 #include <cfloat>
 #include <cstdio>
+#include <cstring>
+
+#if defined(_WIN32)
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace urge {
 
@@ -56,6 +67,38 @@ namespace {
 
 constexpr SDL_Scancode kToggleSettingsKey = SDL_SCANCODE_F1;
 constexpr SDL_Scancode kToggleFPSKey = SDL_SCANCODE_F2;
+constexpr SDL_Scancode kCycleSpeedKey = SDL_SCANCODE_F5;
+constexpr SDL_Scancode kScreenshotKey = SDL_SCANCODE_F8;
+
+bool DetectChineseLocale() {
+#if defined(_WIN32)
+  const LANGID lang = GetUserDefaultUILanguage();
+  return PRIMARYLANGID(lang) == LANG_CHINESE;
+#else
+  const char* lang = std::getenv("LC_ALL");
+  if (!lang || !*lang)
+    lang = std::getenv("LANG");
+  return lang && (SDL_strncasecmp(lang, "zh", 2) == 0);
+#endif
+}
+
+std::string PathBaseName(const std::string& path) {
+  const size_t slash = path.find_last_of("/\\");
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+bool ContainsCaseInsensitive(const std::string& haystack, const char* needle) {
+  if (!needle || !*needle)
+    return true;
+  const size_t nlen = std::strlen(needle);
+  if (nlen > haystack.size())
+    return false;
+  for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
+    if (SDL_strncasecmp(haystack.c_str() + i, needle, nlen) == 0)
+      return true;
+  }
+  return false;
+}
 
 constexpr const char* kKeySlots[] = {
     "DOWN", "LEFT", "RIGHT", "UP", "A", "B", "C", "X", "Y", "Z", "L", "R",
@@ -185,6 +228,24 @@ ImGuiManager::ImGuiManager(SDL_Window* window) : window_(window) {
     platform_ready_ = true;
   else
     LOGGER_ERROR("the SDL3 platform backend of the debug UI did not start");
+
+  RefreshLanguage();
+}
+
+void ImGuiManager::RefreshLanguage() {
+  const std::string& pref = Config::Get().platform.ui_language;
+  if (SDL_strcasecmp(pref.c_str(), "zh") == 0)
+    use_zh_ = true;
+  else if (SDL_strcasecmp(pref.c_str(), "en") == 0)
+    use_zh_ = false;
+  else
+    use_zh_ = DetectChineseLocale();
+}
+
+void ImGuiManager::ShowToast(std::string message, double duration_sec) {
+  toast_message_ = std::move(message);
+  toast_expire_ms_ =
+      SDL_GetTicks() + static_cast<uint64_t>(std::max(0.5, duration_sec) * 1000.0);
 }
 
 ImGuiManager::~ImGuiManager() {
@@ -242,6 +303,9 @@ void ImGuiManager::ProcessEvent(const SDL_Event& event) {
   }
 
   const auto& input = Config::Get().input;
+  const bool no_mods =
+      (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_SHIFT |
+                        SDL_KMOD_GUI)) == 0;
   // If the setting changes while the panel is open, F1 can still close it.
   if (scancode == kToggleSettingsKey && (!input.disable_f1 || settings_visible_)) {
     settings_visible_ = !settings_visible_;
@@ -249,11 +313,22 @@ void ImGuiManager::ProcessEvent(const SDL_Event& event) {
       capture_slot_ = -1;
 
       SaveSettings();
+    } else {
+      ToolboxBridge::Get().PushCommand({ToolboxCommand::Type::kRefresh});
     }
     LOGGER_INFO("settings overlay {}", settings_visible_ ? "shown" : "hidden");
   } else if (scancode == kToggleFPSKey && !input.disable_f2) {
     fps_visible_ = !fps_visible_;
     LOGGER_INFO("frame monitor {}", fps_visible_ ? "shown" : "hidden");
+  } else if (scancode == kCycleSpeedKey && no_mods && !settings_visible_) {
+    const float mult = Graphics::Get().CycleSpeedMultiplier();
+    char buf[64] = {};
+    std::snprintf(buf, sizeof(buf),
+                  use_zh_ ? "游戏倍速: %.1fx (F5)" : "Speed: %.1fx (F5)",
+                  static_cast<double>(mult));
+    ShowToast(buf, 1.8);
+  } else if (scancode == kScreenshotKey && no_mods) {
+    Graphics::Get().RequestScreenshot();
   }
 }
 
@@ -289,10 +364,17 @@ void ImGuiManager::Update() {
   if (!renderer_ready_)
     return;
 
+  if (ToolboxBridge::Get().ConsumeCloseOverlay() && settings_visible_) {
+    settings_visible_ = false;
+    capture_slot_ = -1;
+  }
+
   ImGui_ImplSDL3_NewFrame();
   ImGui_ImplWGPU_NewFrame();
   ApplyUIScale();
   ImGui::NewFrame();
+
+  BuildHudOverlay();
 
   if (fps_visible())
     BuildFPSWindow();
@@ -301,6 +383,45 @@ void ImGuiManager::Update() {
     BuildSettingsWindow();
 
   ImGui::Render();
+}
+
+void ImGuiManager::BuildHudOverlay() {
+  const ImGuiViewport* viewport = ImGui::GetMainViewport();
+  const float speed = Graphics::Get().speed_multiplier();
+  const uint64_t now = SDL_GetTicks();
+  const bool show_speed = std::abs(speed - 1.0f) >= 0.05f && !settings_visible_;
+  const bool show_toast = !toast_message_.empty() && now < toast_expire_ms_;
+
+  const ImGuiWindowFlags hud_flags =
+      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
+      ImGuiWindowFlags_NoNav;
+
+  if (show_speed) {
+    ImGui::SetNextWindowBgAlpha(0.68f);
+    ImGui::SetNextWindowPos(
+        ImVec2(viewport->Pos.x + viewport->Size.x - U(10.0f),
+               viewport->Pos.y + U(10.0f)),
+        ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    if (ImGui::Begin("##urge_plus_speed_badge", nullptr, hud_flags)) {
+      ImGui::TextColored(ImVec4(1.0f, 0.84f, 0.25f, 1.0f), ">> %.1fx  [F5]",
+                         static_cast<double>(speed));
+    }
+    ImGui::End();
+  }
+
+  if (show_toast) {
+    ImGui::SetNextWindowBgAlpha(0.78f);
+    ImGui::SetNextWindowPos(
+        ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f,
+               viewport->Pos.y + viewport->Size.y - U(18.0f)),
+        ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    if (ImGui::Begin("##urge_plus_toast", nullptr, hud_flags)) {
+      ImGui::TextUnformatted(toast_message_.c_str());
+    }
+    ImGui::End();
+  }
 }
 
 void ImGuiManager::RenderDrawData(wgpu::RenderPassEncoder pass) {
@@ -338,23 +459,35 @@ void ImGuiManager::BuildSettingsWindow() {
   }
 
   if (ImGui::BeginTabBar("##settings_tabs")) {
-    if (ImGui::BeginTabItem("Key bindings")) {
-      BuildKeyboardPanel();
-      ImGui::EndTabItem();
-    }
-    if (ImGui::BeginTabItem("Graphics")) {
+    if (ImGui::BeginTabItem(Tr("画面与超分###tab_gfx", "Graphics###tab_gfx"))) {
       BuildGraphicsPanel();
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem("Audio")) {
+    if (ImGui::BeginTabItem(Tr("音频与MIDI###tab_audio", "Audio###tab_audio"))) {
       BuildAudioPanel();
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem("Engine")) {
+    if (ImGui::BeginTabItem(
+            Tr("按键绑定###tab_keys", "Key bindings###tab_keys"))) {
+      BuildKeyboardPanel();
+      ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem(
+            Tr("玩家工具箱###tab_tools", "Toolbox###tab_tools"))) {
+      BuildToolboxPanel();
+      ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem(
+            Tr("实时日志###tab_console", "Console###tab_console"))) {
+      BuildConsolePanel();
+      ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem(
+            Tr("引擎与兼容###tab_engine", "Engine###tab_engine"))) {
       BuildEnginePanel();
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem("About")) {
+    if (ImGui::BeginTabItem(Tr("关于###tab_about", "About###tab_about"))) {
       BuildAboutPanel();
       ImGui::EndTabItem();
     }
@@ -516,40 +649,123 @@ void ImGuiManager::BuildGraphicsPanel() {
   bool changed = false;
 
   bool fullscreen = graphics.Attr_Fullscreen().value_or(false);
-  if (ImGui::Checkbox("Fullscreen", &fullscreen)) {
+  if (ImGui::Checkbox(Tr("全屏显示 (Alt+Enter)", "Fullscreen (Alt+Enter)"),
+                      &fullscreen)) {
     graphics.Attr_Fullscreen(fullscreen);
     changed = true;
   }
 
   bool vsync = graphics.Attr_VSync().value_or(true);
-  if (ImGui::Checkbox("VSync", &vsync)) {
+  if (ImGui::Checkbox(Tr("垂直同步 (VSync)", "VSync"), &vsync)) {
     graphics.Attr_VSync(vsync);
     changed = true;
   }
 
   bool frame_skip = graphics.Attr_FrameSkip().value_or(true);
-  if (ImGui::Checkbox("Frame skip", &frame_skip)) {
+  if (ImGui::Checkbox(Tr("自动跳帧", "Frame skip"), &frame_skip)) {
     graphics.Attr_FrameSkip(frame_skip);
     changed = true;
   }
 
-  static const char* const kResizableModes[] = {"None", "Free", "Ratio"};
+  const char* resizable_modes_zh[] = {"固定尺寸 (None)", "自由拉伸 (Free)",
+                                      "等比缩放 (Ratio)"};
+  const char* resizable_modes_en[] = {"None", "Free", "Ratio"};
   int resizable = static_cast<int>(graphics.resizable());
-  if (ImGui::Combo("Resizable", &resizable, kResizableModes,
-                   static_cast<int>(std::size(kResizableModes)))) {
+  if (ImGui::Combo(Tr("窗口缩放", "Resizable"), &resizable,
+                   use_zh_ ? resizable_modes_zh : resizable_modes_en, 3)) {
     graphics.SetResizable(static_cast<WindowResizable>(resizable));
     changed = true;
   }
 
   bool background_running = config.display.background_running;
-  if (ImGui::Checkbox("Run in background", &background_running)) {
+  if (ImGui::Checkbox(Tr("后台继续运行", "Run in background"),
+                      &background_running)) {
     config.display.background_running = background_running;
     changed = true;
   }
   if (ImGui::IsItemHovered()) {
     ImGui::SetTooltip(
-        "Keep the game running while the window is unfocused.\n"
-        "When off, the picture, logic and audio pause.");
+        "%s",
+        Tr("窗口失焦时保持画面、逻辑与音频运行。\n关闭后切出窗口会自动暂停。",
+           "Keep the game running while the window is unfocused.\n"
+           "When off, the picture, logic and audio pause."));
+  }
+
+  ImGui::Spacing();
+  ImGui::Separator();
+  ImGui::Spacing();
+
+  // Live speed multiplier (engine FrameLimiter) + quick presets.
+  float speed = graphics.speed_multiplier();
+  if (ImGui::SliderFloat(Tr("游戏倍速 (F5 切换)", "Game Speed (F5)"), &speed,
+                         0.5f, 8.0f, "%.2fx")) {
+    graphics.SetSpeedMultiplier(speed);
+  }
+  for (float preset : {1.0f, 2.0f, 3.0f, 4.0f}) {
+    char label[16] = {};
+    std::snprintf(label, sizeof(label), "%.0fx", static_cast<double>(preset));
+    if (preset > 1.0f)
+      ImGui::SameLine();
+    if (ImGui::SmallButton(label))
+      graphics.SetSpeedMultiplier(preset);
+  }
+
+  ImGui::Spacing();
+
+  // Live Upscaler shader switcher (no restart required).
+  static constexpr const char* kUpscalerValues[] = {
+      "off", "nearest", "linear", "bicubic", "lanczos", "fsr1",
+  };
+  const char* upscaler_labels_zh[] = {
+      "关闭 (off)",
+      "像素锐利 (nearest)",
+      "双线性平滑 (linear)",
+      "双三次插值 (bicubic)",
+      "Lanczos 锐化 (lanczos)",
+      "AMD FSR1 锐化超分 (fsr1)",
+  };
+  const char* upscaler_labels_en[] = {
+      "Off",     "Nearest (Sharp pixels)", "Linear (Bilinear)",
+      "Bicubic", "Lanczos",                "AMD FSR1 (EASU + RCAS)",
+  };
+  int upscaler_idx = 0;
+  for (int i = 0; i < static_cast<int>(std::size(kUpscalerValues)); ++i) {
+    if (SDL_strcasecmp(config.gfx.upscaler.c_str(), kUpscalerValues[i]) == 0) {
+      upscaler_idx = i;
+      break;
+    }
+  }
+  if (ImGui::Combo(Tr("实时超分着色器", "Live Upscaler"), &upscaler_idx,
+                   use_zh_ ? upscaler_labels_zh : upscaler_labels_en,
+                   static_cast<int>(std::size(kUpscalerValues)))) {
+    graphics.SetUpscalerMode(kUpscalerValues[upscaler_idx]);
+    changed = true;
+  }
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip(
+        "%s",
+        Tr("放大窗口或全屏时立即生效（推荐搭配等比缩放或全屏使用 FSR1）。",
+           "Active immediately when window is scaled or fullscreen."));
+  }
+
+  // Live Present Sampler switcher.
+  static constexpr const char* kSamplerValues[] = {"nearest", "linear"};
+  const char* sampler_labels_zh[] = {"邻近点采样 (nearest)", "线性滤波 (linear)"};
+  const char* sampler_labels_en[] = {"Nearest", "Linear"};
+  int sampler_idx =
+      SDL_strcasecmp(config.gfx.present_sampler.c_str(), "linear") == 0 ? 1 : 0;
+  if (ImGui::Combo(Tr("最终采样器", "Present Sampler"), &sampler_idx,
+                   use_zh_ ? sampler_labels_zh : sampler_labels_en, 2)) {
+    graphics.SetPresentSampler(kSamplerValues[sampler_idx]);
+    changed = true;
+  }
+
+  ImGui::Spacing();
+  if (ImGui::Button(Tr("无损 PNG 截图 (F8)", "Save PNG Screenshot (F8)")))
+    graphics.RequestScreenshot();
+  if (!graphics.last_screenshot_path().empty()) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", graphics.last_screenshot_path().c_str());
   }
 
   if (changed) {
@@ -565,22 +781,22 @@ void ImGuiManager::BuildGraphicsPanel() {
     return value.empty() ? fallback : value.c_str();
   };
 
-  ImGui::Text("Present sampler  %s",
-              text_or(config.gfx.present_sampler, "nearest"));
-  ImGui::Text("Screen upscaler  %s", text_or(config.gfx.upscaler, "off"));
-  ImGui::Text("Resolution       %d x %d", graphics.Width(), graphics.Height());
+  ImGui::Text("%s  %d x %d", Tr("逻辑分辨率:", "Resolution:"), graphics.Width(),
+              graphics.Height());
 
   const DeviceInfo& info = GPUDevice::Get().info();
-  ImGui::TextWrapped("GPU  %s", text_or(info.adapter_device, "unknown"));
+  ImGui::TextWrapped("GPU:  %s", text_or(info.adapter_device, "unknown"));
   if (!info.adapter_vendor.empty() || info.vendor_id != 0) {
-    ImGui::TextWrapped("Vendor  %s  (%04X:%04X)",
+    ImGui::TextWrapped("%s  %s  (%04X:%04X)", Tr("厂商:", "Vendor:"),
                        text_or(info.adapter_vendor, "unknown"),
                        static_cast<unsigned>(info.vendor_id),
                        static_cast<unsigned>(info.device_id));
   }
   if (!info.adapter_architecture.empty())
-    ImGui::TextWrapped("Arch  %s", info.adapter_architecture.c_str());
-  ImGui::Text("Backend  %s", text_or(info.backend, "unknown"));
+    ImGui::TextWrapped("%s  %s", Tr("架构:", "Arch:"),
+                       info.adapter_architecture.c_str());
+  ImGui::Text("%s  %s", Tr("图形后端:", "Backend:"),
+              text_or(info.backend, "unknown"));
 }
 
 void ImGuiManager::BuildAudioPanel() {
@@ -592,42 +808,43 @@ void ImGuiManager::BuildAudioPanel() {
   };
 
   int32_t master = audio.Attr_MasterVolume().value_or(100);
-  if (ImGui::SliderInt("Master volume", &master, 0, 100))
+  if (ImGui::SliderInt(Tr("主音量", "Master volume"), &master, 0, 100))
     audio.Attr_MasterVolume(master);
   save_on_release();
 
   int32_t bgm = audio.Attr_BGMVolume().value_or(100);
-  if (ImGui::SliderInt("BGM volume", &bgm, 0, 100))
+  if (ImGui::SliderInt(Tr("背景音乐 (BGM)", "BGM volume"), &bgm, 0, 100))
     audio.Attr_BGMVolume(bgm);
   save_on_release();
 
   int32_t bgs = audio.Attr_BGSVolume().value_or(100);
-  if (ImGui::SliderInt("BGS volume", &bgs, 0, 100))
+  if (ImGui::SliderInt(Tr("环境音 (BGS)", "BGS volume"), &bgs, 0, 100))
     audio.Attr_BGSVolume(bgs);
   save_on_release();
 
   int32_t me = audio.Attr_MEVolume().value_or(100);
-  if (ImGui::SliderInt("ME volume", &me, 0, 100))
+  if (ImGui::SliderInt(Tr("音乐效果 (ME)", "ME volume"), &me, 0, 100))
     audio.Attr_MEVolume(me);
   save_on_release();
 
   int32_t se = audio.Attr_SEVolume().value_or(100);
-  if (ImGui::SliderInt("SE volume", &se, 0, 100))
+  if (ImGui::SliderInt(Tr("音效 (SE)", "SE volume"), &se, 0, 100))
     audio.Attr_SEVolume(se);
   save_on_release();
 
   ImGui::Spacing();
 
   const std::string& current = audio.output_device();
-  const char* preview = current.empty() ? kDefaultOutputLabel : current.c_str();
+  const char* default_label = Tr("系统默认设备", kDefaultOutputLabel);
+  const char* preview = current.empty() ? default_label : current.c_str();
 
-  if (ImGui::BeginCombo("Output device", preview)) {
+  if (ImGui::BeginCombo(Tr("音频输出设备", "Output device"), preview)) {
     if (output_devices_stale_) {
       output_devices_ = audio.OutputDevices();
       output_devices_stale_ = false;
     }
 
-    if (ImGui::Selectable(kDefaultOutputLabel, current.empty())) {
+    if (ImGui::Selectable(default_label, current.empty())) {
       if (audio.SetOutputDevice({}))
         SaveSettings();
     }
@@ -643,20 +860,421 @@ void ImGuiManager::BuildAudioPanel() {
   } else {
     output_devices_stale_ = true;
   }
+
+  ImGui::Spacing();
+  ImGui::Separator();
+  ImGui::Spacing();
+  ImGui::TextDisabled("%s", Tr("MIDI 合成器调音与音色热切换",
+                               "MIDI Synth DSP & Live SoundFont"));
+
+  float midi_gain = audio.midi_gain_db();
+  if (ImGui::SliderFloat(Tr("MIDI 独立增益 (dB)", "MIDI Gain (dB)"), &midi_gain,
+                         -12.0f, 12.0f, "%+.1f dB")) {
+    audio.SetMIDIGainDb(midi_gain);
+  }
+  save_on_release();
+
+  bool midi_reverb = audio.midi_reverb();
+  if (ImGui::Checkbox(Tr("MIDI 空间混响 (Freeverb)", "MIDI Reverb (Freeverb)"),
+                      &midi_reverb)) {
+    audio.SetMIDIReverb(midi_reverb);
+    SaveSettings();
+  }
+
+  const std::string active_sf = audio.active_midi_soundfont();
+  const std::string sf_preview =
+      active_sf.empty() ? std::string(Tr("自动/未加载", "Auto / Not loaded"))
+                        : PathBaseName(active_sf);
+  if (ImGui::BeginCombo(Tr("MIDI 音色库 (SF2/DLS)", "MIDI SoundFont"),
+                        sf_preview.c_str())) {
+    if (soundfonts_stale_) {
+      soundfonts_ = audio.AvailableSoundFonts();
+      soundfonts_stale_ = false;
+    }
+    if (soundfonts_.empty()) {
+      ImGui::TextDisabled("%s", Tr("未发现 .sf2 / .dls 音色库",
+                                   "No .sf2 / .dls soundfonts found"));
+    }
+    for (const auto& sf : soundfonts_) {
+      const bool selected = (sf == active_sf);
+      const std::string label = PathBaseName(sf) + "##" + sf;
+      if (ImGui::Selectable(label.c_str(), selected)) {
+        if (audio.SetMIDISoundFont(sf)) {
+          SaveSettings();
+          ShowToast(std::string("SoundFont: ") + PathBaseName(sf));
+        }
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", sf.c_str());
+    }
+    ImGui::EndCombo();
+  } else {
+    soundfonts_stale_ = true;
+  }
+  if (!active_sf.empty())
+    ImGui::TextDisabled("%s", active_sf.c_str());
+}
+
+void ImGuiManager::BuildToolboxPanel() {
+  auto& bridge = ToolboxBridge::Get();
+  const uint64_t now = SDL_GetTicks();
+  if (now - last_toolbox_refresh_ms_ >= 400) {
+    last_toolbox_refresh_ms_ = now;
+    bridge.SetRanges(switch_base_id_, variable_base_id_);
+    bridge.PushCommand({ToolboxCommand::Type::kRefresh});
+  }
+
+  const ToolboxSnapshot snap = bridge.Snapshot();
+
+  ImGui::Text("%s %s", Tr("当前场景:", "Scene:"),
+              snap.scene_name.empty() ? "-" : snap.scene_name.c_str());
+  if (snap.has_map) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("  |  %s #%d  (%d, %d)", Tr("地图", "Map"), snap.map_id,
+                        snap.player_x, snap.player_y);
+  }
+  ImGui::SameLine();
+  if (ImGui::SmallButton(Tr("刷新", "Refresh"))) {
+    bridge.SetRanges(switch_base_id_, variable_base_id_);
+    bridge.PushCommand({ToolboxCommand::Type::kRefresh});
+  }
+
+  ImGui::Spacing();
+
+  bool noclip = snap.player_through;
+  if (ImGui::Checkbox(Tr("穿墙模式 (No-Clip)", "No-Clip (Through)"), &noclip)) {
+    ToolboxCommand cmd;
+    cmd.type = ToolboxCommand::Type::kSetNoClip;
+    cmd.bool_value = noclip;
+    bridge.PushCommand(std::move(cmd));
+  }
+  ImGui::SameLine();
+  if (ImGui::Button(Tr("随时存档 (Scene_Save)", "Force Save"))) {
+    bridge.PushCommand({ToolboxCommand::Type::kOpenSaveMenu});
+  }
+  ImGui::SameLine();
+  if (ImGui::Button(Tr("全员满血满蓝", "Full Heal"))) {
+    bridge.PushCommand({ToolboxCommand::Type::kHealParty});
+  }
+
+  if (snap.has_party) {
+    if (!gold_initialized_) {
+      edit_gold_value_ = static_cast<int32_t>(
+          std::clamp<int64_t>(snap.gold, 0, 99999999));
+      gold_initialized_ = true;
+    }
+    ImGui::Text("%s %lld", Tr("当前金钱:", "Gold:"),
+                static_cast<long long>(snap.gold));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(U(110.0f));
+    ImGui::InputInt("##gold_edit", &edit_gold_value_, 0, 0);
+    ImGui::SameLine();
+    if (ImGui::SmallButton(Tr("设为该值", "Set"))) {
+      ToolboxCommand cmd;
+      cmd.type = ToolboxCommand::Type::kSetGold;
+      cmd.int_value = std::max(0, edit_gold_value_);
+      bridge.PushCommand(std::move(cmd));
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("+10000")) {
+      ToolboxCommand cmd;
+      cmd.type = ToolboxCommand::Type::kAddGold;
+      cmd.int_value = 10000;
+      bridge.PushCommand(std::move(cmd));
+    }
+  }
+
+  ImGui::Spacing();
+  if (ImGui::BeginTabBar("##toolbox_subtabs")) {
+    if (ImGui::BeginTabItem(Tr("开关 ($game_switches)", "Switches"))) {
+      ImGui::SetNextItemWidth(U(100.0f));
+      if (ImGui::InputInt(Tr("起始编号##sw_base", "Start ID##sw_base"),
+                          &switch_base_id_, 20, 100)) {
+        switch_base_id_ = std::clamp(switch_base_id_, 1, 9980);
+        bridge.SetRanges(switch_base_id_, variable_base_id_);
+        bridge.PushCommand({ToolboxCommand::Type::kRefresh});
+      }
+      ImGui::SameLine();
+      if (ImGui::SmallButton("<< -20")) {
+        switch_base_id_ = std::max(1, switch_base_id_ - 20);
+        bridge.SetRanges(switch_base_id_, variable_base_id_);
+        bridge.PushCommand({ToolboxCommand::Type::kRefresh});
+      }
+      ImGui::SameLine();
+      if (ImGui::SmallButton("+20 >>")) {
+        switch_base_id_ = std::min(9980, switch_base_id_ + 20);
+        bridge.SetRanges(switch_base_id_, variable_base_id_);
+        bridge.PushCommand({ToolboxCommand::Type::kRefresh});
+      }
+
+      if (ImGui::BeginChild("##sw_scroll", ImVec2(0.0f, U(180.0f)),
+                            ImGuiChildFlags_Borders)) {
+        if (ImGui::BeginTable("##sw_table", 3,
+                              ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_BordersInnerH)) {
+          ImGui::TableSetupColumn("ID", ImGuiTableColumnFlags_WidthFixed,
+                                  U(52.0f));
+          ImGui::TableSetupColumn(Tr("名称", "Name"),
+                                  ImGuiTableColumnFlags_WidthStretch);
+          ImGui::TableSetupColumn(Tr("状态", "State"),
+                                  ImGuiTableColumnFlags_WidthFixed, U(70.0f));
+          ImGui::TableHeadersRow();
+          for (const auto& sw : snap.switches) {
+            ImGui::TableNextRow();
+            ImGui::PushID(sw.id);
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Text("%04d", sw.id);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(sw.name.empty() ? "-" : sw.name.c_str());
+            ImGui::TableSetColumnIndex(2);
+            if (sw.value) {
+              ImGui::PushStyleColor(ImGuiCol_Button,
+                                    ImVec4(0.18f, 0.56f, 0.28f, 1.0f));
+            }
+            if (ImGui::SmallButton(sw.value ? "ON " : "OFF")) {
+              ToolboxCommand cmd;
+              cmd.type = ToolboxCommand::Type::kSetSwitch;
+              cmd.id = sw.id;
+              cmd.bool_value = !sw.value;
+              bridge.PushCommand(std::move(cmd));
+            }
+            if (sw.value)
+              ImGui::PopStyleColor();
+            ImGui::PopID();
+          }
+          ImGui::EndTable();
+        }
+      }
+      ImGui::EndChild();
+      ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem(Tr("变量 ($game_variables)", "Variables"))) {
+      ImGui::SetNextItemWidth(U(100.0f));
+      if (ImGui::InputInt(Tr("起始编号##var_base", "Start ID##var_base"),
+                          &variable_base_id_, 20, 100)) {
+        variable_base_id_ = std::clamp(variable_base_id_, 1, 9980);
+        bridge.SetRanges(switch_base_id_, variable_base_id_);
+        bridge.PushCommand({ToolboxCommand::Type::kRefresh});
+      }
+      ImGui::SameLine();
+      if (ImGui::SmallButton("<< -20##v")) {
+        variable_base_id_ = std::max(1, variable_base_id_ - 20);
+        bridge.SetRanges(switch_base_id_, variable_base_id_);
+        bridge.PushCommand({ToolboxCommand::Type::kRefresh});
+      }
+      ImGui::SameLine();
+      if (ImGui::SmallButton("+20 >>##v")) {
+        variable_base_id_ = std::min(9980, variable_base_id_ + 20);
+        bridge.SetRanges(switch_base_id_, variable_base_id_);
+        bridge.PushCommand({ToolboxCommand::Type::kRefresh});
+      }
+
+      ImGui::SetNextItemWidth(U(85.0f));
+      ImGui::InputInt(Tr("修改ID", "Edit ID"), &edit_var_id_, 1, 10);
+      edit_var_id_ = std::clamp(edit_var_id_, 1, 9999);
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(U(100.0f));
+      ImGui::InputInt(Tr("新值", "Value"), &edit_var_value_, 1, 100);
+      ImGui::SameLine();
+      if (ImGui::SmallButton(Tr("写入变量", "Apply"))) {
+        ToolboxCommand cmd;
+        cmd.type = ToolboxCommand::Type::kSetVariable;
+        cmd.id = edit_var_id_;
+        cmd.int_value = edit_var_value_;
+        bridge.PushCommand(std::move(cmd));
+      }
+
+      if (ImGui::BeginChild("##var_scroll", ImVec2(0.0f, U(150.0f)),
+                            ImGuiChildFlags_Borders)) {
+        if (ImGui::BeginTable("##var_table", 3,
+                              ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_BordersInnerH)) {
+          ImGui::TableSetupColumn("ID", ImGuiTableColumnFlags_WidthFixed,
+                                  U(52.0f));
+          ImGui::TableSetupColumn(Tr("名称", "Name"),
+                                  ImGuiTableColumnFlags_WidthStretch);
+          ImGui::TableSetupColumn(Tr("当前值", "Value"),
+                                  ImGuiTableColumnFlags_WidthFixed, U(100.0f));
+          ImGui::TableHeadersRow();
+          for (const auto& v : snap.variables) {
+            ImGui::TableNextRow();
+            ImGui::PushID(v.id);
+            ImGui::TableSetColumnIndex(0);
+            char id_btn[16] = {};
+            std::snprintf(id_btn, sizeof(id_btn), "%04d", v.id);
+            if (ImGui::SmallButton(id_btn)) {
+              edit_var_id_ = v.id;
+              if (v.is_integer)
+                edit_var_value_ = static_cast<int32_t>(
+                    std::clamp<int64_t>(v.int_value, -99999999, 99999999));
+            }
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(v.name.empty() ? "-" : v.name.c_str());
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(v.value.c_str());
+            ImGui::PopID();
+          }
+          ImGui::EndTable();
+        }
+      }
+      ImGui::EndChild();
+      ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem(Tr("Ruby 控制台", "Ruby Eval"))) {
+      ImGui::SetNextItemWidth(-U(84.0f));
+      const bool enter_pressed = ImGui::InputText(
+          "##ruby_eval", ruby_eval_buf_, sizeof(ruby_eval_buf_),
+          ImGuiInputTextFlags_EnterReturnsTrue);
+      ImGui::SameLine();
+      if ((ImGui::Button(Tr("执行", "Run")) || enter_pressed) &&
+          ruby_eval_buf_[0] != '\0') {
+        ToolboxCommand cmd;
+        cmd.type = ToolboxCommand::Type::kEvalRuby;
+        cmd.text = ruby_eval_buf_;
+        bridge.PushCommand(std::move(cmd));
+      }
+      if (!snap.eval_output.empty()) {
+        if (ImGui::BeginChild("##eval_out", ImVec2(0.0f, U(140.0f)),
+                              ImGuiChildFlags_Borders)) {
+          ImGui::TextWrapped("%s", snap.eval_output.c_str());
+        }
+        ImGui::EndChild();
+      }
+      ImGui::EndTabItem();
+    }
+
+    ImGui::EndTabBar();
+  }
+
+  if (!snap.last_status.empty()) {
+    ImGui::Spacing();
+    ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.60f, 1.0f), "%s",
+                       snap.last_status.c_str());
+  }
+}
+
+void ImGuiManager::BuildConsolePanel() {
+  std::vector<LogEntry> latest;
+  const uint64_t serial = GetRecentLogs(latest);
+  if (serial != log_cache_serial_) {
+    log_cache_ = std::move(latest);
+    log_cache_serial_ = serial;
+  }
+
+  ImGui::Checkbox("INFO", &log_show_info_);
+  ImGui::SameLine();
+  ImGui::Checkbox("WARN", &log_show_warn_);
+  ImGui::SameLine();
+  ImGui::Checkbox("ERROR", &log_show_error_);
+  ImGui::SameLine();
+  ImGui::Checkbox(Tr("自动滚底", "Auto-scroll"), &log_auto_scroll_);
+
+  ImGui::SetNextItemWidth(U(180.0f));
+  ImGui::InputTextWithHint("##log_filter", Tr("关键词过滤...", "Filter..."),
+                           log_filter_buf_, sizeof(log_filter_buf_));
+  ImGui::SameLine();
+  if (ImGui::SmallButton(Tr("清空", "Clear"))) {
+    ClearRecentLogs();
+    log_cache_.clear();
+  }
+  ImGui::SameLine();
+  if (ImGui::SmallButton(Tr("复制全部", "Copy All"))) {
+    std::string all;
+    for (const auto& entry : log_cache_) {
+      all += entry.text;
+      all.push_back('\n');
+    }
+    SDL_SetClipboardText(all.c_str());
+    ShowToast(Tr("日志已复制到剪贴板", "Logs copied to clipboard"), 1.8);
+  }
+
+  ImGui::Spacing();
+  if (ImGui::BeginChild("##log_scroll", ImVec2(0.0f, 0.0f),
+                        ImGuiChildFlags_Borders,
+                        ImGuiWindowFlags_HorizontalScrollbar)) {
+    for (const auto& entry : log_cache_) {
+      if (entry.level == LogLevel::kError && !log_show_error_)
+        continue;
+      if (entry.level == LogLevel::kWarn && !log_show_warn_)
+        continue;
+      if ((entry.level == LogLevel::kInfo || entry.level == LogLevel::kDebug ||
+           entry.level == LogLevel::kTrace) &&
+          !log_show_info_)
+        continue;
+      if (!ContainsCaseInsensitive(entry.text, log_filter_buf_))
+        continue;
+
+      ImVec4 color(0.88f, 0.90f, 0.93f, 1.0f);
+      if (entry.level == LogLevel::kError)
+        color = ImVec4(1.0f, 0.42f, 0.42f, 1.0f);
+      else if (entry.level == LogLevel::kWarn)
+        color = ImVec4(1.0f, 0.78f, 0.30f, 1.0f);
+      ImGui::TextColored(color, "%s", entry.text.c_str());
+    }
+    if (log_auto_scroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 10.0f)
+      ImGui::SetScrollHereY(1.0f);
+  }
+  ImGui::EndChild();
 }
 
 void ImGuiManager::BuildEnginePanel() {
-  const auto& config = Config::Get();
+  auto& config = Config::Get();
   const auto text_or = [](const std::string& value) {
     return value.empty() ? std::string("unknown") : value;
   };
 
-  DrawInfoRows("##engine_build",
-               {
-                   {"RGSS", RgssLabel(config.game.rgss)},
-                   {"Commit", text_or(system_info::git_commit())},
-                   {"Build", text_or(system_info::build_time())},
-               });
+  // Language switcher.
+  static constexpr const char* kLangValues[] = {"", "zh", "en"};
+  const char* lang_labels[] = {"自动 (Auto)", "简体中文", "English"};
+  int lang_idx = 0;
+  if (SDL_strcasecmp(config.platform.ui_language.c_str(), "zh") == 0)
+    lang_idx = 1;
+  else if (SDL_strcasecmp(config.platform.ui_language.c_str(), "en") == 0)
+    lang_idx = 2;
+  if (ImGui::Combo(Tr("界面语言 / UI Language", "UI Language / 界面语言"),
+                   &lang_idx, lang_labels, 3)) {
+    config.platform.ui_language = kLangValues[lang_idx];
+    RefreshLanguage();
+    SaveSettings();
+  }
+
+  ImGui::Spacing();
+  bool legacy_mode = config.compat.legacy_mode;
+  if (ImGui::Checkbox(
+          Tr("老游戏兼容模式 (CP932/GBK自动转码 + Ruby 1.8语法修复，重启生效)",
+             "Legacy Script Compat (CP932/GBK + Ruby 1.8 syntax, restart)"),
+          &legacy_mode)) {
+    config.compat.legacy_mode = legacy_mode;
+    SaveSettings();
+  }
+
+  bool win32_shim = config.compat.win32_safe_shim;
+  if (ImGui::Checkbox(
+          Tr("Win32API 安全代理 (FindWindow/Alt+Enter/MCI 实时生效)",
+             "Win32API Safe Hybrid Shim (FindWindow/Alt+Enter/MCI, live)"),
+          &win32_shim)) {
+    config.compat.win32_safe_shim = win32_shim;
+    SaveSettings();
+  }
+
+  ImGui::Spacing();
+  ImGui::Separator();
+  ImGui::Spacing();
+
+  DrawInfoRows(
+      "##engine_build",
+      {
+          {"Engine", "URGE-Plus (C++20 / Dawn WebGPU / CRuby 4.0)"},
+          {"RGSS", RgssLabel(config.game.rgss)},
+          {"INI", config.filename()},
+          {"Preload", config.compat.preload_script.empty()
+                          ? std::string("-")
+                          : config.compat.preload_script},
+          {"Commit", text_or(system_info::git_commit())},
+          {"Build", text_or(system_info::build_time())},
+      });
 
   ImGui::Spacing();
   ImGui::Separator();
@@ -683,10 +1301,19 @@ void ImGuiManager::BuildEnginePanel() {
 }
 
 void ImGuiManager::BuildAboutPanel() {
-  ImGui::TextUnformatted("URGE Engine");
+  ImGui::TextUnformatted("URGE-Plus — Next-Gen Universal RGSS1/2/3 Engine");
+  ImGui::TextDisabled(
+      "%s",
+      Tr("基于 Admenri/urge (MIT) 深度定制：外部通用启动器、实时超分、倍速、MIDI "
+         "调音、老游戏兼容与玩家工具箱。",
+         "Customized fork of Admenri/urge (MIT): Universal launcher, live "
+         "upscalers, speed control, MIDI DSP, legacy compat & player toolbox."));
   ImGui::Spacing();
 
-  if (ImGui::Button("Open GitHub repository"))
+  if (ImGui::Button(Tr("打开 URGE-Plus 仓库", "Open URGE-Plus Fork")))
+    SDL_OpenURL("https://github.com/huangyanxu/urge");
+  ImGui::SameLine();
+  if (ImGui::Button(Tr("打开上游 Admenri/urge", "Open Upstream Admenri/urge")))
     SDL_OpenURL("https://github.com/Admenri/urge");
 
   ImGui::Spacing();

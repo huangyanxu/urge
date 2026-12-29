@@ -58,6 +58,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 #include "SDL3/SDL_iostream.h"
 #include "SDL3/SDL_log.h"
@@ -211,6 +212,104 @@ std::filesystem::path PathFromUTF8(const std::string& text) {
 std::string PathToUTF8(const std::filesystem::path& path) {
   const std::u8string text = path.generic_u8string();
   return std::string(text.begin(), text.end());
+}
+
+bool HasExtensionIgnoreCase(const std::filesystem::path& path,
+                            const char* ext) {
+  const std::string actual = PathToUTF8(path.extension());
+  return SDL_strcasecmp(actual.c_str(), ext) == 0;
+}
+
+bool IsKnownEngineSwitch(const std::string& arg) {
+  if (arg.empty() || arg[0] == '-')
+    return true;
+  static constexpr const char* kSwitches[] = {
+      "debug", "test", "btest", "console", "bstats", "fpsmonitor",
+  };
+  for (const char* sw : kSwitches) {
+    if (SDL_strcasecmp(arg.c_str(), sw) == 0)
+      return true;
+  }
+  return false;
+}
+
+bool FileContainsGameSection(const std::filesystem::path& ini_path) {
+  const std::string utf8 = PathToUTF8(ini_path);
+  SDL_IOStream* stream = SDL_IOFromFile(utf8.c_str(), "rb");
+  if (!stream)
+    return false;
+  char buf[2048] = {};
+  const size_t read = SDL_ReadIO(stream, buf, sizeof(buf) - 1);
+  SDL_CloseIO(stream);
+  std::string text(buf, read);
+  for (char& c : text)
+    if (c >= 'A' && c <= 'Z')
+      c = static_cast<char>(c - 'A' + 'a');
+  return text.find("[game]") != std::string::npos;
+}
+
+bool IsGameDirectory(const std::filesystem::path& dir,
+                     const std::filesystem::path& exe_stem) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec))
+    return false;
+
+  auto exists_file = [&](const std::filesystem::path& rel) {
+    std::error_code file_ec;
+    return std::filesystem::is_regular_file(dir / rel, file_ec);
+  };
+
+  if (!exe_stem.empty() &&
+      exists_file(PathFromUTF8(PathToUTF8(exe_stem) + ".ini")))
+    return true;
+  if (exists_file("Game.ini") || exists_file("game.ini"))
+    return true;
+  if (exists_file("Data/Scripts.rxdata") ||
+      exists_file("Data/Scripts.rvdata") ||
+      exists_file("Data/Scripts.rvdata2"))
+    return true;
+
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    std::error_code entry_ec;
+    if (!it->is_regular_file(entry_ec))
+      continue;
+    const auto p = it->path();
+    if (HasExtensionIgnoreCase(p, ".rgssad") ||
+        HasExtensionIgnoreCase(p, ".rgss2a") ||
+        HasExtensionIgnoreCase(p, ".rgss3a"))
+      return true;
+  }
+  return false;
+}
+
+std::string DetectIniStem(const std::filesystem::path& dir,
+                          const std::string& preferred_stem) {
+  std::error_code ec;
+  auto has_ini = [&](const std::string& stem) {
+    if (stem.empty())
+      return false;
+    std::error_code file_ec;
+    return std::filesystem::is_regular_file(
+        dir / PathFromUTF8(stem + ".ini"), file_ec);
+  };
+
+  if (has_ini(preferred_stem))
+    return preferred_stem;
+  if (has_ini("Game"))
+    return "Game";
+
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    std::error_code entry_ec;
+    if (!it->is_regular_file(entry_ec))
+      continue;
+    const auto p = it->path();
+    if (HasExtensionIgnoreCase(p, ".ini") && FileContainsGameSection(p))
+      return PathToUTF8(p.stem());
+  }
+
+  return preferred_stem.empty() ? std::string("Game") : preferred_stem;
 }
 #endif
 
@@ -368,14 +467,92 @@ bool Initialize(AppState& state,
   const std::filesystem::path executable = std::filesystem::path(argv[0]);
 #endif
 
-  // Game directory (where the executable lives)
-  std::filesystem::path game_dir = executable.parent_path();
-  if (game_dir.empty())
-    game_dir = std::filesystem::path(".");
+  // Game directory (where the executable lives by default).
+  std::filesystem::path exe_dir = executable.parent_path();
+  if (exe_dir.empty())
+    exe_dir = std::filesystem::path(".");
+  std::filesystem::path game_dir = exe_dir;
+  std::string preferred_stem = PathToUTF8(executable.stem());
+  const std::string launcher_dir_utf8 = PathToUTF8(exe_dir);
 
-  // The extension never belongs to the name: `Game.exe` and `Game` are the
-  // same game, and both read `Game.ini`.
-  state.app = PathToUTF8(executable.stem());
+  // URGE-Plus: Parse --game / -g / --ini or drag-and-drop positional target.
+  std::filesystem::path target_override;
+  std::filesystem::path ini_override;
+  {
+    std::vector<std::filesystem::path> raw_args;
+#if defined(_WIN32)
+    raw_args = platform::win32::GetCommandLineArgs();
+#else
+    raw_args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i)
+      if (argv[i])
+        raw_args.push_back(PathFromUTF8(argv[i]));
+#endif
+    for (size_t i = 1; i < raw_args.size(); ++i) {
+      const std::string utf8 = PathToUTF8(raw_args[i]);
+      if ((utf8 == "--game" || utf8 == "-g") && i + 1 < raw_args.size()) {
+        target_override = raw_args[++i];
+      } else if (utf8.rfind("--game=", 0) == 0) {
+        target_override = PathFromUTF8(utf8.substr(7));
+      } else if (utf8 == "--ini" && i + 1 < raw_args.size()) {
+        ini_override = raw_args[++i];
+      } else if (utf8.rfind("--ini=", 0) == 0) {
+        ini_override = PathFromUTF8(utf8.substr(6));
+      } else if (target_override.empty() && !IsKnownEngineSwitch(utf8)) {
+        std::error_code exists_ec;
+        if (std::filesystem::exists(raw_args[i], exists_ec))
+          target_override = raw_args[i];
+      }
+    }
+  }
+
+  bool external_launch = false;
+  if (!target_override.empty()) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(target_override, ec)) {
+      if (HasExtensionIgnoreCase(target_override, ".ini"))
+        preferred_stem = PathToUTF8(target_override.stem());
+      else
+        preferred_stem.clear();
+      game_dir = target_override.parent_path();
+      if (game_dir.empty())
+        game_dir = std::filesystem::path(".");
+      external_launch = true;
+    } else if (std::filesystem::is_directory(target_override, ec)) {
+      game_dir = target_override;
+      preferred_stem.clear();
+      external_launch = true;
+    } else {
+      exception_state.Throw(urge::ExceptionState::kIOError,
+                            "Game target does not exist: {}",
+                            PathToUTF8(target_override));
+      return false;
+    }
+  }
+
+  if (!ini_override.empty()) {
+    preferred_stem = PathToUTF8(ini_override.stem());
+    if (target_override.empty() && !ini_override.parent_path().empty()) {
+      game_dir = ini_override.parent_path();
+      external_launch = true;
+    }
+  }
+
+#if defined(_WIN32)
+  if (!external_launch && !IsGameDirectory(exe_dir, executable.stem())) {
+    auto picked = platform::win32::PickGameDirectory();
+    if (!picked.has_value()) {
+      state.startup_canceled = true;
+      return false;
+    }
+    game_dir = *picked;
+    preferred_stem.clear();
+    external_launch = true;
+  }
+#endif
+
+  state.app = external_launch ? DetectIniStem(game_dir, preferred_stem)
+                              : PathToUTF8(executable.stem());
   state.base_dir = PathToUTF8(game_dir);
 #if defined(__APPLE__)
   // The startup folder picker needs SDL to initialize the Cocoa application.
@@ -472,15 +649,25 @@ bool Initialize(AppState& state,
   const auto game_files = io->EnumDir("");
   for (const char* extension : {".rgss3a", ".rgss2a", ".rgssad"}) {
     const std::string expected = state.app + extension;
+    const size_t ext_len = SDL_strlen(extension);
     std::string path;
+    std::string fallback_path;
     for (const auto& name : game_files) {
       PHYSFS_Stat stat;
-      if (SDL_strcasecmp(name.c_str(), expected.c_str()) == 0 &&
-          PHYSFS_stat(name.c_str(), &stat) && stat.filetype == PHYSFS_FILETYPE_REGULAR) {
+      if (!PHYSFS_stat(name.c_str(), &stat) ||
+          stat.filetype != PHYSFS_FILETYPE_REGULAR)
+        continue;
+      if (SDL_strcasecmp(name.c_str(), expected.c_str()) == 0) {
         path = name;
         break;
       }
+      if (fallback_path.empty() && name.size() > ext_len &&
+          SDL_strcasecmp(name.c_str() + name.size() - ext_len, extension) == 0) {
+        fallback_path = name;
+      }
     }
+    if (path.empty())
+      path = fallback_path;
     if (path.empty())
       continue;
     if (!io->MountArchive(path)) {
@@ -516,6 +703,9 @@ bool Initialize(AppState& state,
   urge::Config::Reset(state.config);
   if (exception_state.HadException())
     return false;
+#if !defined(OS_EMSCRIPTEN) && !defined(OS_ANDROID)
+  state.config->platform.launcher_dir = launcher_dir_utf8;
+#endif
 
   /* The switches the host was started with are recorded before anything can
      read them: the binding mirrors them onto the RGSS `$DEBUG` / `$TEST` /

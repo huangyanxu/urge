@@ -73,6 +73,7 @@ class AudioClip {
   void Close();
 
   bool IsOpen() const { return open_; }
+  bool is_midi() const { return is_midi_; }
 
   // Only valid on the audio thread after the sound has been attached.
   ma_sound* sound() { return &sound_; }
@@ -110,6 +111,7 @@ class AudioClip {
   ma_sound sound_ = {};
   bool decoder_ready_ = false;
   bool open_ = false;
+  bool is_midi_ = false;
   ma_uint64 initial_frame_ = 0;
 
   std::atomic<ma_uint64> cursor_frames_{0};
@@ -128,6 +130,11 @@ class AudioService {
   static AudioService* Create(const std::string& output = {},
                               const std::string& midi_soundfont = {});
   bool SetupMIDI();
+  bool SetMIDISoundFont(const std::string& path);
+  const std::string& active_midi_soundfont() const {
+    return active_midi_soundfont_;
+  }
+  std::vector<std::string> ListAvailableSoundFonts() const;
 
   void SetMasterVolume(int32_t volume);
 
@@ -193,6 +200,7 @@ class AudioService {
   Kernel* kernel_ = nullptr;
   std::string output_device_;
   std::string midi_soundfont_;
+  std::string active_midi_soundfont_;
   std::shared_ptr<const audioformat::SoundBank> midi_font_;
   bool midi_attempted_ = false;
   std::atomic<bool> paused_{false};

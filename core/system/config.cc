@@ -24,6 +24,9 @@
 #include <charconv>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -143,6 +146,22 @@ int32_t ParseInteger(const std::string& text, int32_t fallback) {
   return value;
 }
 
+float ParseFloat(const std::string& text, float fallback) {
+  if (text.empty())
+    return fallback;
+  char* end = nullptr;
+  const float value = std::strtof(text.c_str(), &end);
+  if (end == text.c_str() || *end != '\0' || !std::isfinite(value))
+    return fallback;
+  return value;
+}
+
+std::string FormatFloat(float value) {
+  char buf[32] = {};
+  std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(value));
+  return std::string(buf);
+}
+
 bool ParseBoolean(const std::string& text, bool fallback) {
   if (text.empty())
     return fallback;
@@ -259,6 +278,12 @@ const std::vector<ConfigField>& Fields() {
              ParseBoolean(value, config.platform.win_console);
        },
        nullptr, nullptr},
+      {"Platform", "UILanguage", ConfigPersist::kOnChange,
+       [](const Config& config) { return config.platform.ui_language; },
+       [](Config& config, const std::string& value) {
+         config.platform.ui_language = value;
+       },
+       nullptr, nullptr},
 
       {"Audio", "MIDISoundFont", ConfigPersist::kOnChange,
        [](const Config& config) { return config.audio.midi_soundfont; },
@@ -311,6 +336,24 @@ const std::vector<ConfigField>& Fields() {
        [](const Config& config) { return config.audio.output_device; },
        [](Config& config, const std::string& value) {
          config.audio.output_device = value;
+       },
+       nullptr, nullptr},
+      {"Audio", "MIDIGain", ConfigPersist::kOnChange,
+       [](const Config& config) {
+         return FormatFloat(config.audio.midi_gain_db);
+       },
+       [](Config& config, const std::string& value) {
+         config.audio.midi_gain_db = std::clamp(
+             ParseFloat(value, config.audio.midi_gain_db), -12.0f, 12.0f);
+       },
+       nullptr, nullptr},
+      {"Audio", "MIDIReverb", ConfigPersist::kOnChange,
+       [](const Config& config) {
+         return BooleanText(config.audio.midi_reverb);
+       },
+       [](Config& config, const std::string& value) {
+         config.audio.midi_reverb =
+             ParseBoolean(value, config.audio.midi_reverb);
        },
        nullptr, nullptr},
 
@@ -387,6 +430,15 @@ const std::vector<ConfigField>& Fields() {
              ParseBoolean(value, config.display.background_running);
        },
        nullptr, nullptr},
+      {"Display", "SpeedMultiplier", ConfigPersist::kNever,
+       [](const Config& config) {
+         return FormatFloat(config.display.speed_multiplier);
+       },
+       [](Config& config, const std::string& value) {
+         config.display.speed_multiplier = std::clamp(
+             ParseFloat(value, config.display.speed_multiplier), 0.25f, 8.0f);
+       },
+       nullptr, nullptr},
 
       {"Window", "Resizable", ConfigPersist::kOnChange,
        [](const Config& config) {
@@ -443,6 +495,31 @@ const std::vector<ConfigField>& Fields() {
        [](const Config& config) { return BooleanText(config.input.disable_f2); },
        [](Config& config, const std::string& value) {
          config.input.disable_f2 = ParseBoolean(value, config.input.disable_f2);
+       },
+       nullptr, nullptr},
+
+      {"Compat", "LegacyMode", ConfigPersist::kOnChange,
+       [](const Config& config) {
+         return BooleanText(config.compat.legacy_mode);
+       },
+       [](Config& config, const std::string& value) {
+         config.compat.legacy_mode =
+             ParseBoolean(value, config.compat.legacy_mode);
+       },
+       nullptr, nullptr},
+      {"Compat", "Win32SafeShim", ConfigPersist::kOnChange,
+       [](const Config& config) {
+         return BooleanText(config.compat.win32_safe_shim);
+       },
+       [](Config& config, const std::string& value) {
+         config.compat.win32_safe_shim =
+             ParseBoolean(value, config.compat.win32_safe_shim);
+       },
+       nullptr, nullptr},
+      {"Compat", "PreloadScript", ConfigPersist::kOnChange,
+       [](const Config& config) { return config.compat.preload_script; },
+       [](Config& config, const std::string& value) {
+         config.compat.preload_script = value;
        },
        nullptr, nullptr},
   };

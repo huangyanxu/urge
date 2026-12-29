@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <ctime>
 #include <memory>
 #include <span>
 #include <string>
@@ -58,6 +60,7 @@
 #include "core/render/uniform.h"
 #include "core/scene/sprite_batch.h"
 #include "core/system/config.h"
+#include "core/system/filesystem.h"
 #include "core/system/screen_orientation.h"
 
 #include <cmath>
@@ -168,9 +171,11 @@ Graphics::Graphics(URGE_EXCEPT) : frame_rate_(Config::Get().xp() ? 40 : 60) {
 
   vsync_ = config.display.vsync;
   frame_skip_ = config.display.frame_skip;
+  speed_multiplier_ = std::clamp(config.display.speed_multiplier, 0.25f, 8.0f);
 
   SyncHostTickRate(frame_rate_);
   limiter_.SetRate(frame_rate_);
+  limiter_.SetSpeedMultiplier(speed_multiplier_);
 
   auto window_flag =
       SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS | SDL_WINDOW_HIDDEN;
@@ -262,16 +267,42 @@ void Graphics::Update(URGE_EXCEPT) {
 
   BitmapQueue::Get().Flush();
 
-  profiler_->BeginRecord(Profiler::kRender);
-  if (!frozen_)
-    root_->Render(screen_, Color::Black());
-  ++frame_count_;
-  profiler_->EndRecord();
+  const bool fast_forward_skip =
+      speed_multiplier_ > 1.01f && !frozen_ && !screenshot_requested_ &&
+      !ImGuiManager::Get().settings_visible() && last_present_tick_ != 0 &&
+      TicksToMilliseconds(frame_begin - last_present_tick_) < 14.0;
 
-  PresentInternal(exception_state);
+  if (fast_forward_skip) {
+    ++frame_count_;
+    ProcessEvents(exception_state);
+    if (frame_callback_ && !exception_state.HadException())
+      frame_callback_();
+#if defined(URGE_RUNNER_POLL)
+    if (!exception_state.HadException()) {
+      SetCurrentFramePhase(FramePhase::kOther);
+      pace_delay_ms_ = limiter_.Wait(frame_begin_tick_);
+      SetCurrentFramePhase(FramePhase::kUpdate);
+    }
+#endif
+    if (exception_state.HadException())
+      return;
+  } else {
+    profiler_->BeginRecord(Profiler::kRender);
+    if (!frozen_)
+      root_->Render(screen_, Color::Black());
+    ++frame_count_;
+    profiler_->EndRecord();
 
-  if (frame_callback_)
-    frame_callback_();
+    if (screenshot_requested_) {
+      screenshot_requested_ = false;
+      SaveScreenshotNow();
+    }
+
+    PresentInternal(exception_state);
+
+    if (frame_callback_)
+      frame_callback_();
+  }
 
   const uint64_t pace_begin = SDL_GetPerformanceCounter();
   if (present_callback_ && !exception_state.HadException())
@@ -522,6 +553,96 @@ void Graphics::SetResizable(WindowResizable value) {
 
   present_.configured = false;
   ApplyAspectConstraint();
+}
+
+void Graphics::SetSpeedMultiplier(float multiplier) {
+  const float clamped = std::clamp(multiplier, 0.25f, 8.0f);
+  if (std::abs(clamped - speed_multiplier_) < 0.005f)
+    return;
+  speed_multiplier_ = clamped;
+  Config::Get().display.speed_multiplier = clamped;
+  limiter_.SetSpeedMultiplier(clamped);
+  RequestFrameReset();
+  LOGGER_INFO("[URGE+] Speed multiplier: {:.2f}x", speed_multiplier_);
+}
+
+float Graphics::CycleSpeedMultiplier() {
+  float next = 1.0f;
+  if (speed_multiplier_ < 1.5f)
+    next = 2.0f;
+  else if (speed_multiplier_ < 2.5f)
+    next = 3.0f;
+  else if (speed_multiplier_ < 3.5f)
+    next = 4.0f;
+  else
+    next = 1.0f;
+  SetSpeedMultiplier(next);
+  return next;
+}
+
+void Graphics::SetUpscalerMode(const std::string& mode_name) {
+  const Upscaler::Mode parsed = Upscaler::ParseMode(mode_name);
+  const std::string canonical = Upscaler::ModeName(parsed);
+  Config::Get().gfx.upscaler = canonical;
+  upscaler_ = std::make_unique<Upscaler>(parsed);
+  present_.configured = false;
+  present_.source_generation = 0;
+  LOGGER_INFO("[URGE+] Upscaler switched live to: {}", canonical);
+}
+
+void Graphics::SetPresentSampler(const std::string& sampler_name) {
+  const bool linear = SDL_strcasecmp(sampler_name.c_str(), "linear") == 0;
+  Config::Get().gfx.present_sampler = linear ? "linear" : "nearest";
+  present_.configured = false;
+  LOGGER_INFO("[URGE+] Present sampler switched live to: {}",
+              Config::Get().gfx.present_sampler);
+}
+
+void Graphics::SaveScreenshotNow() {
+  if (!screen_)
+    return;
+
+  ExceptionState err;
+  RefPtr<Image> image = screen_->ToImage(err);
+  if (err.HadException() || !image) {
+    LOGGER_WARN("[URGE+] Screenshot readback failed: {}", err.message());
+    if (auto* imgui = ImGuiManager::TryGet())
+      imgui->ShowToast("Screenshot failed / 截图失败");
+    return;
+  }
+
+  auto& io = IOService::Get();
+  io.MakeDir("Screenshots");
+
+  std::time_t now = std::time(nullptr);
+  std::tm local_tm{};
+#if defined(_WIN32)
+  localtime_s(&local_tm, &now);
+#else
+  localtime_r(&now, &local_tm);
+#endif
+  char base_name[64] = {};
+  std::snprintf(base_name, sizeof(base_name),
+                "Screenshots/shot_%04d%02d%02d_%02d%02d%02d",
+                local_tm.tm_year + 1900, local_tm.tm_mon + 1, local_tm.tm_mday,
+                local_tm.tm_hour, local_tm.tm_min, local_tm.tm_sec);
+
+  std::string path = std::string(base_name) + ".png";
+  for (int suffix = 2; suffix < 100 && io.Exists(path); ++suffix)
+    path = std::string(base_name) + "_" + std::to_string(suffix) + ".png";
+
+  image->SaveFile(err, path);
+  if (err.HadException()) {
+    LOGGER_WARN("[URGE+] Screenshot save failed: {}", err.message());
+    if (auto* imgui = ImGuiManager::TryGet())
+      imgui->ShowToast("Screenshot save failed / 保存截图失败");
+    return;
+  }
+
+  last_screenshot_path_ = path;
+  LOGGER_INFO("[URGE+] Screenshot saved: {}", path);
+  if (auto* imgui = ImGuiManager::TryGet())
+    imgui->ShowToast("Saved: " + path);
 }
 
 bool Graphics::UpdateBackgroundState() {

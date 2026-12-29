@@ -57,4 +57,9 @@ std::unique_ptr<Decoder> OpenMP3(std::span<const uint8_t> bytes,
 bool IsMIDI(std::span<const uint8_t> bytes);
 bool IsWMA(std::span<const uint8_t> bytes);
 bool IsMP3(std::span<const uint8_t> bytes);
+
+void SetMIDIGainDb(float db);
+float GetMIDIGainDb();
+void SetMIDIReverb(bool enabled);
+bool GetMIDIReverb();
 }  // namespace urge::audioformat

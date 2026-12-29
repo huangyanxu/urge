@@ -1,0 +1,61 @@
+name: Build URGE-Plus Windows x64
+
+on:
+  push:
+    branches: [urge-plus]
+  workflow_dispatch:
+
+concurrency:
+  group: build-urge-plus-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-plus:
+    name: urge-plus-windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: lukka/get-cmake@latest
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $generator = "Visual Studio 17 2022"
+          if (Test-Path $vswhere) {
+            $line = & $vswhere -latest -products * -property catalog_productLineVersion
+            if ($line -match "^18") { $generator = "Visual Studio 18 2026" }
+          }
+          Write-Host "URGE-Plus: generator = $generator"
+          cmake -S . -B build/ci -G $generator -A x64 -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build/ci --config Release --target Game --parallel
+
+      - name: Stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/ci/app/Release/Game.exe dist/URGE-Plus.exe
+          Copy-Item build/ci/app/audio-codec-licenses.txt dist/audio-codec-licenses.txt
+          Copy-Item build/ci/app/ruby-encoding-licenses.txt dist/ruby-encoding-licenses.txt
+          Copy-Item -Recurse build/ci/app/dawn-licenses dist/dawn-licenses
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: urge-plus-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

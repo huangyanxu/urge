@@ -22,6 +22,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include "SDL3/SDL_timer.h"
@@ -31,18 +33,16 @@ namespace urge {
 class FrameLimiter {
  public:
   void SetRate(int32_t rate) {
-    const uint64_t frequency = SDL_GetPerformanceFrequency();
-    frequency_ = frequency;
-
-    if (rate <= 0 || frequency == 0) {
-      period_ = 0;
-      next_ = 0;
-      return;
-    }
-
-    period_ = frequency / static_cast<uint64_t>(rate);
-    next_ = 0;
+    base_rate_ = rate;
+    RecomputePeriod();
   }
+
+  void SetSpeedMultiplier(float multiplier) {
+    speed_multiplier_ = std::clamp(multiplier, 0.25f, 8.0f);
+    RecomputePeriod();
+  }
+
+  float speed_multiplier() const { return speed_multiplier_; }
 
   int32_t rate() const {
     if (period_ == 0 || frequency_ == 0)
@@ -78,6 +78,27 @@ class FrameLimiter {
   void Reset() { next_ = 0; }
 
  private:
+  void RecomputePeriod() {
+    const uint64_t frequency = SDL_GetPerformanceFrequency();
+    frequency_ = frequency;
+
+    if (base_rate_ <= 0 || frequency == 0) {
+      period_ = 0;
+      next_ = 0;
+      return;
+    }
+
+    const double effective_rate =
+        std::max(1.0, static_cast<double>(base_rate_) *
+                          static_cast<double>(speed_multiplier_));
+    const double raw_period = static_cast<double>(frequency) / effective_rate;
+    period_ = raw_period >= 1.0 ? static_cast<uint64_t>(std::llround(raw_period))
+                                : 1ull;
+    next_ = 0;
+  }
+
+  int32_t base_rate_ = 60;
+  float speed_multiplier_ = 1.0f;
   uint64_t frequency_ = 0;
   uint64_t period_ = 0;
   uint64_t next_ = 0;

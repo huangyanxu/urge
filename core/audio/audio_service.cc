@@ -27,9 +27,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -46,6 +48,7 @@
 #include "core/audio/decoders/soundfont.h"
 #include "core/common/exception.h"
 #include "core/common/logger.h"
+#include "core/system/config.h"
 #include "core/system/filesystem.h"
 
 #ifndef MA_NO_DEVICE_IO
@@ -181,6 +184,8 @@ struct MusicChannel {
   std::unique_ptr<AudioClip> clip;
   std::string filename;
   bool suspended = false;
+  int32_t volume = 100;
+  int32_t pitch = 100;
 
   bool Playing() const { return clip && SoundPlaying(clip->sound()); }
 
@@ -337,7 +342,8 @@ bool AudioClip::LoadFile(AudioService* service, const std::string& filename) {
   if (bytes_.empty())
     return false;
 
-  if (audioformat::IsMIDI(bytes_) && !service->SetupMIDI()) {
+  is_midi_ = audioformat::IsMIDI(bytes_);
+  if (is_midi_ && !service->SetupMIDI()) {
     ReleaseDecoder();
     return false;
   }
@@ -355,7 +361,8 @@ bool AudioClip::OpenMemory(AudioService* service,
   bytes_ = std::move(bytes);
   memory_usage_.Set(bytes_.capacity());
 
-  if (audioformat::IsMIDI(bytes_) && !service->SetupMIDI()) {
+  is_midi_ = audioformat::IsMIDI(bytes_);
+  if (is_midi_ && !service->SetupMIDI()) {
     ReleaseDecoder();
     return false;
   }
@@ -625,55 +632,143 @@ AudioService* AudioService::Create(const std::string& output,
   return service.release();
 }
 
+namespace {
+
+std::filesystem::path Utf8ToPath(const std::string& text) {
+  return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+
+std::string PathToUtf8String(const std::filesystem::path& path) {
+  const std::u8string text = path.generic_u8string();
+  return std::string(text.begin(), text.end());
+}
+
+bool HasSoundFontExt(const std::string& name) {
+  if (name.size() < 4)
+    return false;
+  const char* ext = name.c_str() + name.size() - 4;
+  return SDL_strcasecmp(ext, ".sf2") == 0 || SDL_strcasecmp(ext, ".dls") == 0;
+}
+
+void ScanSoundFontDir(const std::string& dir_utf8,
+                      std::vector<std::string>& out) {
+  if (dir_utf8.empty())
+    return;
+  std::error_code ec;
+  const std::filesystem::path dir = Utf8ToPath(dir_utf8);
+  if (!std::filesystem::is_directory(dir, ec))
+    return;
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    std::error_code file_ec;
+    if (!it->is_regular_file(file_ec))
+      continue;
+    std::string full = PathToUtf8String(it->path());
+    if (!HasSoundFontExt(full))
+      continue;
+    if (std::find(out.begin(), out.end(), full) == out.end())
+      out.push_back(std::move(full));
+  }
+}
+
+std::shared_ptr<const audioformat::SoundBank> LoadSoundFontFile(
+    std::string path,
+    std::string& error) {
+  std::replace(path.begin(), path.end(), '\\', '/');
+  SDL_IOStream* stream = nullptr;
+  const bool absolute = !path.empty() &&
+                        (path[0] == '/' ||
+                         (path.size() > 2 && path[1] == ':' && path[2] == '/'));
+  if (absolute) {
+    stream = SDL_IOFromFile(path.c_str(), "rb");
+  } else {
+    ExceptionState exception;
+    IOService::Get().OpenRead(
+        exception, path, [&stream](SDL_IOStream* opened, const std::string&) {
+          stream = opened;
+          return true;
+        });
+  }
+  if (!stream) {
+    error = "could not be opened";
+    return {};
+  }
+  const Sint64 size = SDL_GetIOSize(stream);
+  std::vector<uint8_t> bytes;
+  if (size > 0 && size <= 256 * 1024 * 1024) {
+    bytes.resize(static_cast<size_t>(size));
+    const size_t read = SDL_ReadIO(stream, bytes.data(), bytes.size());
+    if (read != bytes.size())
+      bytes.clear();
+  }
+  SDL_CloseIO(stream);
+  return audioformat::LoadSoundBank(bytes, error);
+}
+
+}  // namespace
+
+std::vector<std::string> AudioService::ListAvailableSoundFonts() const {
+  std::vector<std::string> result;
+  auto push_unique = [&](std::string path) {
+    if (path.empty())
+      return;
+    std::replace(path.begin(), path.end(), '\\', '/');
+    if (std::find(result.begin(), result.end(), path) == result.end())
+      result.push_back(std::move(path));
+  };
+
+  if (!midi_soundfont_.empty())
+    push_unique(midi_soundfont_);
+  if (!active_midi_soundfont_.empty())
+    push_unique(active_midi_soundfont_);
+
+  // Scan game directory & SoundFonts/ subdirectories.
+  std::error_code ec;
+  const std::string cwd = PathToUtf8String(std::filesystem::current_path(ec));
+  if (!ec && !cwd.empty()) {
+    ScanSoundFontDir(cwd, result);
+    ScanSoundFontDir(cwd + "/SoundFonts", result);
+    ScanSoundFontDir(cwd + "/Audio", result);
+  }
+
+  // Scan launcher directory & SoundFonts/assets/ subdirectories.
+  if (auto* cfg = Config::TryGet(); cfg && !cfg->platform.launcher_dir.empty()) {
+    const std::string& ldir = cfg->platform.launcher_dir;
+    ScanSoundFontDir(ldir, result);
+    ScanSoundFontDir(ldir + "/SoundFonts", result);
+    ScanSoundFontDir(ldir + "/assets", result);
+  }
+
+#if defined(_WIN32)
+  const char* root =
+      SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "SystemRoot");
+  std::string gm = std::string(root ? root : "C:/Windows") +
+                   "/System32/drivers/gm.dls";
+  std::error_code gm_ec;
+  if (std::filesystem::is_regular_file(Utf8ToPath(gm), gm_ec))
+    push_unique(std::move(gm));
+#elif defined(SDL_PLATFORM_MACOS)
+  const std::string gs =
+      "/System/Library/Components/CoreAudio.component/Contents/"
+      "Resources/gs_instruments.dls";
+  std::error_code gs_ec;
+  if (std::filesystem::is_regular_file(Utf8ToPath(gs), gs_ec))
+    push_unique(gs);
+#endif
+  return result;
+}
+
 bool AudioService::SetupMIDI() {
   if (midi_attempted_)
     return static_cast<bool>(midi_font_);
   midi_attempted_ = true;
-  std::vector<std::string> candidates;
-  if (!midi_soundfont_.empty())
-    candidates.push_back(midi_soundfont_);
-#if defined(_WIN32)
-  const char* root =
-      SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "SystemRoot");
-  candidates.push_back(std::string(root ? root : "C:/Windows") +
-                       "/System32/drivers/gm.dls");
-#elif defined(SDL_PLATFORM_MACOS)
-  candidates.push_back(
-      "/System/Library/Components/CoreAudio.component/Contents/"
-      "Resources/gs_instruments.dls");
-#endif
+  std::vector<std::string> candidates = ListAvailableSoundFonts();
   for (auto path : candidates) {
-    std::replace(path.begin(), path.end(), '\\', '/');
-    SDL_IOStream* stream = nullptr;
-    bool absolute = !path.empty() &&
-                    (path[0] == '/' ||
-                     (path.size() > 2 && path[1] == ':' && path[2] == '/'));
-    if (absolute) {
-      stream = SDL_IOFromFile(path.c_str(), "rb");
-    } else {
-      ExceptionState exception;
-      IOService::Get().OpenRead(
-          exception, path, [&stream](SDL_IOStream* opened, const std::string&) {
-            stream = opened;
-            return true;
-          });
-    }
-    if (!stream) {
-      LOGGER_WARN("[Audio] MIDI soundfont '{}' could not be opened", path);
-      continue;
-    }
-    Sint64 size = SDL_GetIOSize(stream);
-    std::vector<uint8_t> bytes;
-    if (size > 0 && size <= 256 * 1024 * 1024) {
-      bytes.resize(static_cast<size_t>(size));
-      size_t read = SDL_ReadIO(stream, bytes.data(), bytes.size());
-      if (read != bytes.size())
-        bytes.clear();
-    }
-    SDL_CloseIO(stream);
     std::string error;
-    midi_font_ = audioformat::LoadSoundBank(bytes, error);
-    if (midi_font_) {
+    auto bank = LoadSoundFontFile(path, error);
+    if (bank) {
+      midi_font_ = std::move(bank);
+      active_midi_soundfont_ = path;
       LOGGER_INFO("[Audio] MIDI soundfont: {} ({} regions)", path,
                   midi_font_->regions.size());
       return true;
@@ -682,6 +777,61 @@ bool AudioService::SetupMIDI() {
   }
   LOGGER_WARN("[Audio] MIDI disabled: no usable DLS/SF2 soundfont");
   return false;
+}
+
+bool AudioService::SetMIDISoundFont(const std::string& path) {
+  std::string target = path;
+  if (target.empty()) {
+    // Empty means system default (prefer gm.dls / first discovered fallback).
+    midi_soundfont_.clear();
+    const auto list = ListAvailableSoundFonts();
+    if (!list.empty())
+      target = list.back();
+  }
+  if (target.empty())
+    return false;
+
+  std::string error;
+  auto new_bank = LoadSoundFontFile(target, error);
+  if (!new_bank) {
+    LOGGER_WARN("[Audio] Failed to hot-swap MIDI soundfont '{}': {}", target,
+                error);
+    return false;
+  }
+
+  std::string restart_bgm;
+  int32_t restart_vol = 100;
+  int32_t restart_pitch = 100;
+  float restart_pos = 0.0f;
+  bool was_playing_midi = false;
+
+  RunSync([&] {
+    midi_font_ = std::move(new_bank);
+    midi_soundfont_ = path;
+    active_midi_soundfont_ = target;
+    midi_attempted_ = true;
+
+    auto& bgm = kernel_->Music(AudioBus::kBGM);
+    if (bgm.clip && bgm.clip->is_midi() && (bgm.Playing() || bgm.suspended)) {
+      ma_uint64 frames = 0;
+      ma_sound_get_cursor_in_pcm_frames(bgm.clip->sound(), &frames);
+      restart_bgm = bgm.filename;
+      restart_vol = bgm.volume;
+      restart_pitch = bgm.pitch;
+      restart_pos = static_cast<float>(static_cast<double>(frames) * 1000.0 /
+                                       kEngineSampleRate);
+      was_playing_midi = true;
+      bgm = {};
+    }
+  });
+
+  LOGGER_INFO("[Audio] MIDI soundfont switched live: {} ({} regions)", target,
+              midi_font_->regions.size());
+
+  if (was_playing_midi && !restart_bgm.empty())
+    Play(AudioBus::kBGM, restart_bgm, restart_vol, restart_pitch, restart_pos);
+
+  return true;
 }
 
 void AudioService::SetMasterVolume(int32_t volume) {
@@ -776,6 +926,8 @@ void AudioService::Play(AudioBus bus,
       ma_sound_set_stop_time_in_pcm_frames(sound, std::numeric_limits<ma_uint64>::max());
       ma_sound_set_fade_in_pcm_frames(sound, 1.0f, 1.0f, 0);
       ConfigurePlayback(sound, volume, pitch, pos);
+      music.volume = volume;
+      music.pitch = pitch;
       reused = true;
     });
     if (reused)
@@ -802,7 +954,7 @@ void AudioService::Play(AudioBus bus,
     // between replacing one ME with another.
     if (bus == AudioBus::kME)
       kernel_->Music(AudioBus::kBGM).Suspend();
-    kernel_->Music(bus) = {std::move(clip), filename, suspended};
+    kernel_->Music(bus) = {std::move(clip), filename, suspended, volume, pitch};
   });
 }
 

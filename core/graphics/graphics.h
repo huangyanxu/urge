@@ -99,6 +99,17 @@ class Graphics : public Singleton<Graphics> {
   WindowResizable resizable() const;
   void SetResizable(WindowResizable value);
 
+  // URGE-Plus runtime controls (non-binding C++ APIs).
+  float speed_multiplier() const { return speed_multiplier_; }
+  void SetSpeedMultiplier(float multiplier);
+  float CycleSpeedMultiplier();
+  void SetUpscalerMode(const std::string& mode_name);
+  void SetPresentSampler(const std::string& sampler_name);
+  void RequestScreenshot() { screenshot_requested_ = true; }
+  const std::string& last_screenshot_path() const {
+    return last_screenshot_path_;
+  }
+
   // Freezes the game while the window is unfocused and background running is
   // off.  The host asks this once per frame and skips resuming the script when
   // it returns true; the audio device is paused on the transition.
@@ -171,6 +182,7 @@ class Graphics : public Singleton<Graphics> {
   void WaitInBackground(URGE_EXCEPT);
 
   void ApplyAspectConstraint();
+  void SaveScreenshotNow();
 
   FrameCallback frame_callback_ = nullptr;
   FramePresentCallback present_callback_ = nullptr;
@@ -195,6 +207,9 @@ class Graphics : public Singleton<Graphics> {
   bool frame_skip_ = true;
   bool vsync_ = true;
   bool background_paused_ = false;
+  float speed_multiplier_ = 1.0f;
+  bool screenshot_requested_ = false;
+  std::string last_screenshot_path_;
 
   std::unique_ptr<Profiler> profiler_ = std::make_unique<Profiler>();
 

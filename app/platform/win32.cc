@@ -29,7 +29,10 @@
 #include <vector>
 
 #include <io.h>
+#define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
+#include <shobjidl.h>
 
 
 namespace {
@@ -163,6 +166,59 @@ std::filesystem::path GetExecutablePath() {
       return {};
     buffer.resize(buffer.size() * 2);
   }
+}
+
+std::vector<std::filesystem::path> GetCommandLineArgs() {
+  std::vector<std::filesystem::path> result;
+  int wargc = 0;
+  LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+  if (!wargv)
+    return result;
+  result.reserve(static_cast<size_t>(wargc));
+  for (int i = 0; i < wargc; ++i) {
+    if (wargv[i])
+      result.emplace_back(wargv[i]);
+  }
+  LocalFree(wargv);
+  return result;
+}
+
+std::optional<std::filesystem::path> PickGameDirectory() {
+  const HRESULT init_hr =
+      CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  const bool should_uninit = SUCCEEDED(init_hr);
+  if (FAILED(init_hr) && init_hr != RPC_E_CHANGED_MODE)
+    return std::nullopt;
+
+  std::optional<std::filesystem::path> selected;
+  IFileOpenDialog* dialog = nullptr;
+  if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                 CLSCTX_INPROC_SERVER,
+                                 IID_PPV_ARGS(&dialog))) &&
+      dialog) {
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options))) {
+      dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST |
+                         FOS_FORCEFILESYSTEM);
+    }
+    dialog->SetTitle(L"URGE-Plus: 选择 RPG Maker 游戏目录 / Select Game Folder");
+    if (SUCCEEDED(dialog->Show(nullptr))) {
+      IShellItem* item = nullptr;
+      if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+        PWSTR path = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+          selected = std::filesystem::path(path);
+          CoTaskMemFree(path);
+        }
+        item->Release();
+      }
+    }
+    dialog->Release();
+  }
+
+  if (should_uninit)
+    CoUninitialize();
+  return selected;
 }
 
 bool InitializeStandardStreams() {

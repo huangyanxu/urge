@@ -25,11 +25,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <format>
 #include <iterator>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace urge {
 
@@ -41,6 +43,11 @@ enum class LogLevel : std::uint8_t {
   kError,
 
   kOff,
+};
+
+struct LogEntry {
+  LogLevel level = LogLevel::kInfo;
+  std::string text;
 };
 
 inline LogLevel GetLogLevel();
@@ -99,6 +106,31 @@ inline std::mutex& WriteMutex() {
   return mutex;
 }
 
+inline constexpr std::size_t kMaxRingEntries = 512;
+
+inline std::deque<LogEntry>& RingBuffer() {
+  static std::deque<LogEntry> buffer;
+  return buffer;
+}
+
+inline std::uint64_t& RingSerial() {
+  static std::uint64_t serial = 0;
+  return serial;
+}
+
+}
+
+inline std::uint64_t GetRecentLogs(std::vector<LogEntry>& out) {
+  std::lock_guard lock(logger_detail::WriteMutex());
+  const auto& ring = logger_detail::RingBuffer();
+  out.assign(ring.begin(), ring.end());
+  return logger_detail::RingSerial();
+}
+
+inline void ClearRecentLogs() {
+  std::lock_guard lock(logger_detail::WriteMutex());
+  logger_detail::RingBuffer().clear();
+  ++logger_detail::RingSerial();
 }
 
 inline LogLevel GetLogLevel() {
@@ -146,6 +178,17 @@ inline void LogWrite(LogLevel level,
 
     if (auto sink = logger_detail::SinkCallback())
       sink(line, logger_detail::SinkUser());
+
+    {
+      auto& ring = logger_detail::RingBuffer();
+      if (ring.size() >= logger_detail::kMaxRingEntries)
+        ring.pop_front();
+      std::string trimmed = line;
+      if (!trimmed.empty() && trimmed.back() == '\n')
+        trimmed.pop_back();
+      ring.push_back(LogEntry{level, std::move(trimmed)});
+      ++logger_detail::RingSerial();
+    }
 
     if (last)
       break;

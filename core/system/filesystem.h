@@ -46,6 +46,7 @@ class IOService : public Singleton<IOService> {
   bool MountArchive(const std::string& path, bool prepend = true);
 
   bool Exists(const std::string& filename);
+  bool MakeDir(const std::string& dir);
   std::vector<std::string> EnumDir(const std::string& dir);
 
   using OpenCallback = std::function<bool(SDL_IOStream*, const std::string&)>;

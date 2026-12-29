@@ -96,6 +96,15 @@ class Audio : public Singleton<Audio> {
 
   bool SetOutputDevice(std::string name);
 
+  // URGE-Plus MIDI polish & SoundFont hot-swap APIs.
+  void SetMIDIGainDb(float db);
+  float midi_gain_db() const;
+  void SetMIDIReverb(bool enabled);
+  bool midi_reverb() const;
+  bool SetMIDISoundFont(const std::string& path);
+  std::string active_midi_soundfont() const;
+  std::vector<std::string> AvailableSoundFonts() const;
+
   // Pauses the output device for the background-pause feature.
   void SetBackgroundPaused(bool paused);
 

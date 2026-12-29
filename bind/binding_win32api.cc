@@ -5,9 +5,18 @@
 
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
+#include "SDL3/SDL_stdinc.h"
+#include "SDL3/SDL_video.h"
+
+#include "core/common/logger.h"
+#include "core/graphics/graphics.h"
+#include "core/system/config.h"
+
+#define NOMINMAX
 #include <windows.h>
 
 #include "ffi.h"
@@ -210,7 +219,123 @@ RB_FUNC(Win32API_call) {
   else if (result_kind != TypeKind::kVoid)
     result_address = &number_result;
 
-  ffi_call(&object->cif, FFI_FN(object->proc), result_address, arguments);
+  bool intercepted = false;
+  if (urge::Config::TryGet() && urge::Config::Get().compat.win32_safe_shim) {
+    // Normalize DLL basename without path or .dll extension.
+    std::string lib = object->library;
+    const size_t slash = lib.find_last_of("\\/");
+    if (slash != std::string::npos)
+      lib = lib.substr(slash + 1);
+    if (lib.size() > 4 &&
+        SDL_strcasecmp(lib.c_str() + lib.size() - 4, ".dll") == 0)
+      lib.resize(lib.size() - 4);
+
+    auto get_urge_hwnd = []() -> HWND {
+      auto* graphics = urge::Graphics::TryGet();
+      if (!graphics || !graphics->window())
+        return nullptr;
+      return static_cast<HWND>(SDL_GetPointerProperty(
+          SDL_GetWindowProperties(graphics->window()),
+          SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    };
+
+    const std::string& proc = object->procedure;
+    if (SDL_strcasecmp(lib.c_str(), "user32") == 0) {
+      const bool is_find_a = SDL_strcasecmp(proc.c_str(), "FindWindow") == 0 ||
+                             SDL_strcasecmp(proc.c_str(), "FindWindowA") == 0;
+      const bool is_find_w = SDL_strcasecmp(proc.c_str(), "FindWindowW") == 0;
+      const bool is_findex_a =
+          SDL_strcasecmp(proc.c_str(), "FindWindowEx") == 0 ||
+          SDL_strcasecmp(proc.c_str(), "FindWindowExA") == 0;
+      const bool is_findex_w =
+          SDL_strcasecmp(proc.c_str(), "FindWindowExW") == 0;
+
+      auto get_string_arg = [&](int idx) -> const char* {
+        VALUE val = NIL_P(converted) ? argv[idx] : rb_ary_entry(converted, idx);
+        if (object->signature.arguments[idx] == TypeKind::kPointer &&
+            RB_TYPE_P(val, T_STRING))
+          return reinterpret_cast<const char*>(
+              static_cast<uintptr_t>(slots[idx]));
+        return nullptr;
+      };
+      auto get_wstring_arg = [&](int idx) -> const wchar_t* {
+        VALUE val = NIL_P(converted) ? argv[idx] : rb_ary_entry(converted, idx);
+        if (object->signature.arguments[idx] == TypeKind::kPointer &&
+            RB_TYPE_P(val, T_STRING) && RSTRING_LEN(val) >= 2)
+          return reinterpret_cast<const wchar_t*>(
+              static_cast<uintptr_t>(slots[idx]));
+        return nullptr;
+      };
+
+      if ((is_find_a && argc >= 2) || (is_findex_a && argc >= 4)) {
+        const int cls_idx = is_findex_a ? 2 : 0;
+        const int ttl_idx = is_findex_a ? 3 : 1;
+        const char* cls_name = get_string_arg(cls_idx);
+        const char* ttl_name = get_string_arg(ttl_idx);
+        bool matched =
+            cls_name && SDL_strcasecmp(cls_name, "RGSS Player") == 0;
+        if (!matched && slots[cls_idx] == 0 && ttl_name &&
+            urge::Graphics::TryGet() && urge::Graphics::Get().window()) {
+          const char* win_title =
+              SDL_GetWindowTitle(urge::Graphics::Get().window());
+          if (win_title && SDL_strcasecmp(ttl_name, win_title) == 0)
+            matched = true;
+        }
+        if (matched) {
+          HWND hwnd = get_urge_hwnd();
+          number_result = static_cast<decltype(number_result)>(
+              reinterpret_cast<intptr_t>(hwnd));
+          intercepted = true;
+        }
+      } else if ((is_find_w && argc >= 2) || (is_findex_w && argc >= 4)) {
+        const int cls_idx = is_findex_w ? 2 : 0;
+        const wchar_t* cls_name = get_wstring_arg(cls_idx);
+        if (cls_name && _wcsicmp(cls_name, L"RGSS Player") == 0) {
+          HWND hwnd = get_urge_hwnd();
+          number_result = static_cast<decltype(number_result)>(
+              reinterpret_cast<intptr_t>(hwnd));
+          intercepted = true;
+        }
+      } else if (SDL_strcasecmp(proc.c_str(), "keybd_event") == 0 &&
+                 argc >= 3) {
+        static bool g_synth_alt = false;
+        const uint32_t vk = static_cast<uint32_t>(slots[0] & 0xFFu);
+        const uint32_t flags = static_cast<uint32_t>(slots[2]);
+        const bool key_up = (flags & KEYEVENTF_KEYUP) != 0;
+        if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) {
+          g_synth_alt = !key_up;
+          number_result = 0;
+          intercepted = true;
+        } else if (vk == VK_RETURN && g_synth_alt) {
+          if (!key_up) {
+            if (auto* graphics = urge::Graphics::TryGet()) {
+              graphics->Attr_Fullscreen(
+                  !graphics->Attr_Fullscreen().value_or(false));
+              LOGGER_INFO(
+                  "[Compat] Intercepted Win32 keybd_event Alt+Enter -> SDL fullscreen");
+            }
+          }
+          number_result = 0;
+          intercepted = true;
+        }
+      }
+    } else if (SDL_strcasecmp(lib.c_str(), "winmm") == 0 &&
+               (SDL_strcasecmp(proc.c_str(), "mciSendString") == 0 ||
+                SDL_strcasecmp(proc.c_str(), "mciSendStringA") == 0 ||
+                SDL_strcasecmp(proc.c_str(), "mciSendStringW") == 0)) {
+      static bool g_warned_mci = false;
+      if (!g_warned_mci) {
+        g_warned_mci = true;
+        LOGGER_WARN(
+            "[Compat] Safely suppressed legacy winmm::mciSendString call");
+      }
+      number_result = 0;
+      intercepted = true;
+    }
+  }
+
+  if (!intercepted)
+    ffi_call(&object->cif, FFI_FN(object->proc), result_address, arguments);
 
   // A pointer result may refer to one of the converted string arguments.
   VALUE result = INT2FIX(0);

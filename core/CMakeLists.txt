@@ -86,7 +86,8 @@ target_link_libraries(urge-core PUBLIC
   imgui-docking
   miniaudio)
 
-target_link_libraries(urge-core PRIVATE urge-monocypher urge-ini-encoding)
+target_link_libraries(urge-core PUBLIC urge-ini-encoding)
+target_link_libraries(urge-core PRIVATE urge-monocypher)
 
 if(URGE_ENABLE_VIDEO)
   target_link_libraries(urge-core PUBLIC dav1d libwebm)

@@ -29,8 +29,10 @@
 #include "core/common/logger.h"
 #include "core/font/font.h"
 #include "core/graphics/graphics.h"
+#include "core/render/toolbox_bridge.h"
 #include "core/system/config.h"
 #include "core/system/filesystem.h"
+#include "core/system/ini_encoding.h"
 
 #include "bind/rpg_rgss1.h"
 #include "bind/rpg_rgss2.h"
@@ -40,11 +42,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <iterator>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "SDL3/SDL_iostream.h"
 #include "SDL3/SDL_timer.h"
 
 extern "C" void rb_call_builtin_inits(void);
@@ -288,6 +293,538 @@ void RecordFailure(VALUE exception) {
   rb_set_errinfo(Qnil);
 }
 
+// --- URGE-Plus Legacy Script Compatibility & Preload Helpers ---
+
+void TranscodeLegacyScriptIfNeeded(std::string& source,
+                                   std::string_view script_name) {
+  if (source.size() >= 3 && static_cast<unsigned char>(source[0]) == 0xEF &&
+      static_cast<unsigned char>(source[1]) == 0xBB &&
+      static_cast<unsigned char>(source[2]) == 0xBF) {
+    source.erase(0, 3);
+  }
+  if (source.empty() || urge::ini_encoding::IsUTF8(source))
+    return;
+
+  // Heuristic: count Shift_JIS hiragana/katakana two-byte sequences to choose
+  // CP932 vs GB18030 ordering.
+  size_t sjis_kana = 0;
+  for (size_t i = 0; i + 1 < source.size(); ++i) {
+    const unsigned char b0 = static_cast<unsigned char>(source[i]);
+    const unsigned char b1 = static_cast<unsigned char>(source[i + 1]);
+    if ((b0 == 0x82 && b1 >= 0x9F && b1 <= 0xF1) ||
+        (b0 == 0x83 && b1 >= 0x40 && b1 <= 0x96)) {
+      ++sjis_kana;
+      ++i;
+    }
+  }
+
+  const char* order[3] = {
+      sjis_kana > 0 ? "CP932" : "GB18030",
+      sjis_kana > 0 ? "GB18030" : "CP932",
+      "CP1252",
+  };
+
+  std::string converted;
+  for (const char* encoding : order) {
+    if (urge::ini_encoding::Convert(source, encoding, "UTF-8", converted)) {
+      source = std::move(converted);
+      LOGGER_INFO("[Compat] Transcoded script '{}' from {} to UTF-8",
+                  script_name, encoding);
+      return;
+    }
+  }
+}
+
+void MigrateRuby18WhenColon(std::string& source, std::string_view script_name) {
+  std::string out;
+  out.reserve(source.size() + 64);
+  size_t migrated = 0;
+  size_t pos = 0;
+
+  while (pos < source.size()) {
+    size_t line_end = source.find('\n', pos);
+    const bool has_nl = line_end != std::string::npos;
+    if (!has_nl)
+      line_end = source.size();
+
+    std::string_view line(source.data() + pos, line_end - pos);
+    size_t indent = 0;
+    while (indent < line.size() &&
+           (line[indent] == ' ' || line[indent] == '\t'))
+      ++indent;
+
+    size_t colon_pos = std::string::npos;
+    if (line.size() >= indent + 5 && line.substr(indent, 4) == "when" &&
+        (line[indent + 4] == ' ' || line[indent + 4] == '\t')) {
+      bool in_single = false;
+      bool in_double = false;
+      int paren_depth = 0;
+      int ternary_depth = 0;
+      for (size_t i = indent + 5; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (in_single) {
+          if (ch == '\\' && i + 1 < line.size())
+            ++i;
+          else if (ch == '\'')
+            in_single = false;
+          continue;
+        }
+        if (in_double) {
+          if (ch == '\\' && i + 1 < line.size())
+            ++i;
+          else if (ch == '"')
+            in_double = false;
+          continue;
+        }
+        if (ch == '#')
+          break;
+        if (ch == '\'') {
+          in_single = true;
+          continue;
+        }
+        if (ch == '"') {
+          in_double = true;
+          continue;
+        }
+        if (ch == '(' || ch == '[' || ch == '{') {
+          ++paren_depth;
+          continue;
+        }
+        if (ch == ')' || ch == ']' || ch == '}') {
+          if (paren_depth > 0)
+            --paren_depth;
+          continue;
+        }
+        if (paren_depth == 0) {
+          if (ch == '?' && i + 1 < line.size() &&
+              (line[i + 1] == ' ' || line[i + 1] == '\t')) {
+            ++ternary_depth;
+            continue;
+          }
+          if (ch == ':') {
+            const char prev = i > 0 ? line[i - 1] : '\0';
+            const char next = i + 1 < line.size() ? line[i + 1] : '\0';
+            if (prev != ':' && next != ':' &&
+                (next == '\0' || next == ' ' || next == '\t' || next == '\r' ||
+                 next == '#' || next == ';')) {
+              if (ternary_depth > 0) {
+                --ternary_depth;
+              } else {
+                colon_pos = i;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (colon_pos != std::string::npos) {
+      out.append(line.substr(0, colon_pos));
+      out.append(" then");
+      out.append(line.substr(colon_pos + 1));
+      ++migrated;
+    } else {
+      out.append(line);
+    }
+
+    if (has_nl)
+      out.push_back('\n');
+    pos = has_nl ? line_end + 1 : source.size();
+  }
+
+  if (migrated > 0) {
+    source = std::move(out);
+    LOGGER_INFO("[Compat] Migrated {} Ruby 1.8 'when ...:' clause(s) in '{}'",
+                migrated, script_name);
+  }
+}
+
+void RunPreloadScriptIfConfigured() {
+  const auto& config = urge::Config::Get();
+  std::string path = config.compat.preload_script;
+  if (path.empty())
+    return;
+
+  std::replace(path.begin(), path.end(), '\\', '/');
+  SDL_IOStream* stream = nullptr;
+  const bool absolute = !path.empty() &&
+                        (path[0] == '/' ||
+                         (path.size() > 2 && path[1] == ':' && path[2] == '/'));
+  if (absolute) {
+    stream = SDL_IOFromFile(path.c_str(), "rb");
+  } else {
+    urge::ExceptionState err;
+    stream = urge::IOService::Get().OpenReadRaw(err, path);
+    if (!stream && !config.platform.launcher_dir.empty()) {
+      const std::string fallback = config.platform.launcher_dir + "/" + path;
+      stream = SDL_IOFromFile(fallback.c_str(), "rb");
+    }
+  }
+  if (!stream) {
+    LOGGER_WARN("[Compat] PreloadScript '{}' could not be opened", path);
+    return;
+  }
+
+  size_t size = 0;
+  void* ptr = SDL_LoadFile_IO(stream, &size, true);
+  if (!ptr || size == 0) {
+    if (ptr)
+      SDL_free(ptr);
+    return;
+  }
+
+  std::string source(static_cast<const char*>(ptr), size);
+  SDL_free(ptr);
+  if (config.compat.legacy_mode) {
+    TranscodeLegacyScriptIfNeeded(source, path);
+    MigrateRuby18WhenColon(source, path);
+  }
+
+  VALUE code = rb_utf8_str_new(source.data(), static_cast<long>(source.size()));
+  VALUE name = rb_utf8_str_new(path.data(), static_cast<long>(path.size()));
+  int state = 0;
+  LOGGER_INFO("[Compat] Evaluating PreloadScript: {}", path);
+  EvalString(code, name, &state);
+  if (state) {
+    VALUE exc = rb_errinfo();
+    LOGGER_ERROR("[Compat] PreloadScript error: {}", RubyExceptionMessage(exc));
+    rb_set_errinfo(Qnil);
+  }
+}
+
+// --- URGE-Plus Safe Main-Thread Ruby Bridge for F1 Player Toolbox ---
+
+bool SafeRubyCall0(VALUE receiver, ID method, VALUE& out) {
+  struct Ctx {
+    VALUE recv;
+    ID mid;
+  } ctx{receiver, method};
+  int state = 0;
+  out = rb_protect(
+      [](VALUE arg) -> VALUE {
+        auto* c = reinterpret_cast<Ctx*>(arg);
+        return rb_funcall(c->recv, c->mid, 0);
+      },
+      reinterpret_cast<VALUE>(&ctx), &state);
+  if (state) {
+    rb_set_errinfo(Qnil);
+    out = Qnil;
+    return false;
+  }
+  return true;
+}
+
+bool SafeRubyCall1(VALUE receiver, ID method, VALUE a0, VALUE& out) {
+  struct Ctx {
+    VALUE recv;
+    ID mid;
+    VALUE arg0;
+  } ctx{receiver, method, a0};
+  int state = 0;
+  out = rb_protect(
+      [](VALUE arg) -> VALUE {
+        auto* c = reinterpret_cast<Ctx*>(arg);
+        return rb_funcall(c->recv, c->mid, 1, c->arg0);
+      },
+      reinterpret_cast<VALUE>(&ctx), &state);
+  if (state) {
+    rb_set_errinfo(Qnil);
+    out = Qnil;
+    return false;
+  }
+  return true;
+}
+
+bool SafeRubyCall2(VALUE receiver, ID method, VALUE a0, VALUE a1, VALUE& out) {
+  struct Ctx {
+    VALUE recv;
+    ID mid;
+    VALUE arg0;
+    VALUE arg1;
+  } ctx{receiver, method, a0, a1};
+  int state = 0;
+  out = rb_protect(
+      [](VALUE arg) -> VALUE {
+        auto* c = reinterpret_cast<Ctx*>(arg);
+        return rb_funcall(c->recv, c->mid, 2, c->arg0, c->arg1);
+      },
+      reinterpret_cast<VALUE>(&ctx), &state);
+  if (state) {
+    rb_set_errinfo(Qnil);
+    out = Qnil;
+    return false;
+  }
+  return true;
+}
+
+std::string SafeValueToString(VALUE value) {
+  if (NIL_P(value))
+    return {};
+  VALUE str = Qnil;
+  if (!SafeRubyCall0(value, rb_intern("to_s"), str) ||
+      !RB_TYPE_P(str, T_STRING))
+    return {};
+  return std::string(RSTRING_PTR(str), static_cast<size_t>(RSTRING_LEN(str)));
+}
+
+std::string SafeValueInspect(VALUE value) {
+  VALUE str = Qnil;
+  if (!SafeRubyCall0(value, rb_intern("inspect"), str) ||
+      !RB_TYPE_P(str, T_STRING))
+    return SafeValueToString(value);
+  return std::string(RSTRING_PTR(str), static_cast<size_t>(RSTRING_LEN(str)));
+}
+
+void RefreshToolboxSnapshot(const std::string& status_override = {}) {
+  auto& bridge = urge::ToolboxBridge::Get();
+  urge::ToolboxSnapshot prev = bridge.Snapshot();
+  urge::ToolboxSnapshot snap;
+  snap.ready = true;
+  snap.last_status = status_override.empty() ? prev.last_status : status_override;
+  snap.eval_output = prev.eval_output;
+
+  int32_t sw_base = 1;
+  int32_t var_base = 1;
+  bridge.GetRanges(sw_base, var_base);
+  snap.switch_base_id = sw_base;
+  snap.variable_base_id = var_base;
+
+  // Scene name (RGSS1/2 $scene, RGSS3 SceneManager.scene).
+  VALUE scene = rb_gv_get("$scene");
+  if (NIL_P(scene) && rb_const_defined(rb_cObject, rb_intern("SceneManager"))) {
+    VALUE sm = rb_const_get(rb_cObject, rb_intern("SceneManager"));
+    SafeRubyCall0(sm, rb_intern("scene"), scene);
+  }
+  if (!NIL_P(scene)) {
+    const char* cname = rb_obj_classname(scene);
+    snap.scene_name = cname ? cname : "Object";
+  }
+
+  VALUE game_map = rb_gv_get("$game_map");
+  VALUE game_player = rb_gv_get("$game_player");
+  if (!NIL_P(game_map)) {
+    VALUE v = Qnil;
+    if (SafeRubyCall0(game_map, rb_intern("map_id"), v) && FIXNUM_P(v)) {
+      snap.has_map = true;
+      snap.map_id = static_cast<int32_t>(FIX2LONG(v));
+    }
+  }
+  if (!NIL_P(game_player)) {
+    VALUE v = Qnil;
+    if (SafeRubyCall0(game_player, rb_intern("x"), v) && FIXNUM_P(v))
+      snap.player_x = static_cast<int32_t>(FIX2LONG(v));
+    if (SafeRubyCall0(game_player, rb_intern("y"), v) && FIXNUM_P(v))
+      snap.player_y = static_cast<int32_t>(FIX2LONG(v));
+    if (SafeRubyCall0(game_player, rb_intern("through"), v))
+      snap.player_through = RTEST(v);
+  }
+
+  VALUE game_party = rb_gv_get("$game_party");
+  if (!NIL_P(game_party)) {
+    VALUE v = Qnil;
+    if (SafeRubyCall0(game_party, rb_intern("gold"), v) && RB_INTEGER_TYPE_P(v)) {
+      snap.has_party = true;
+      snap.gold = NUM2LL(v);
+    }
+  }
+
+  VALUE data_system = rb_gv_get("$data_system");
+  VALUE switch_names = Qnil;
+  VALUE var_names = Qnil;
+  if (!NIL_P(data_system)) {
+    SafeRubyCall0(data_system, rb_intern("switches"), switch_names);
+    SafeRubyCall0(data_system, rb_intern("variables"), var_names);
+  }
+
+  VALUE game_switches = rb_gv_get("$game_switches");
+  if (!NIL_P(game_switches)) {
+    snap.switches.reserve(20);
+    for (int32_t i = 0; i < 20; ++i) {
+      const int32_t id = sw_base + i;
+      urge::ToolboxSwitchItem item;
+      item.id = id;
+      if (RB_TYPE_P(switch_names, T_ARRAY) &&
+          id < RARRAY_LEN(switch_names)) {
+        item.name = SafeValueToString(rb_ary_entry(switch_names, id));
+      }
+      VALUE val = Qnil;
+      if (SafeRubyCall1(game_switches, rb_intern("[]"), INT2NUM(id), val))
+        item.value = RTEST(val);
+      snap.switches.push_back(std::move(item));
+    }
+  }
+
+  VALUE game_variables = rb_gv_get("$game_variables");
+  if (!NIL_P(game_variables)) {
+    snap.variables.reserve(20);
+    for (int32_t i = 0; i < 20; ++i) {
+      const int32_t id = var_base + i;
+      urge::ToolboxVariableItem item;
+      item.id = id;
+      if (RB_TYPE_P(var_names, T_ARRAY) && id < RARRAY_LEN(var_names))
+        item.name = SafeValueToString(rb_ary_entry(var_names, id));
+      VALUE val = Qnil;
+      if (SafeRubyCall1(game_variables, rb_intern("[]"), INT2NUM(id), val)) {
+        if (RB_INTEGER_TYPE_P(val)) {
+          item.is_integer = true;
+          item.int_value = NUM2LL(val);
+          item.value = std::to_string(item.int_value);
+        } else {
+          item.value = SafeValueInspect(val);
+        }
+      }
+      snap.variables.push_back(std::move(item));
+    }
+  }
+
+  bridge.UpdateSnapshot(std::move(snap));
+}
+
+void ProcessToolboxCommands() {
+  auto& bridge = urge::ToolboxBridge::Get();
+  std::deque<urge::ToolboxCommand> cmds;
+  bridge.DrainCommands(cmds);
+  if (cmds.empty())
+    return;
+
+  std::string status;
+  bool need_refresh = false;
+
+  for (const auto& cmd : cmds) {
+    switch (cmd.type) {
+      case urge::ToolboxCommand::Type::kRefresh:
+        need_refresh = true;
+        break;
+
+      case urge::ToolboxCommand::Type::kSetSwitch: {
+        VALUE sw = rb_gv_get("$game_switches");
+        VALUE ignored = Qnil;
+        if (!NIL_P(sw) &&
+            SafeRubyCall2(sw, rb_intern("[]="), INT2NUM(cmd.id),
+                          cmd.bool_value ? Qtrue : Qfalse, ignored)) {
+          VALUE gm = rb_gv_get("$game_map");
+          if (!NIL_P(gm))
+            SafeRubyCall1(gm, rb_intern("need_refresh="), Qtrue, ignored);
+          status = "Switch[" + std::to_string(cmd.id) + "] = " +
+                   (cmd.bool_value ? "ON" : "OFF");
+        }
+        need_refresh = true;
+        break;
+      }
+
+      case urge::ToolboxCommand::Type::kSetVariable: {
+        VALUE vars = rb_gv_get("$game_variables");
+        VALUE ignored = Qnil;
+        if (!NIL_P(vars) &&
+            SafeRubyCall2(vars, rb_intern("[]="), INT2NUM(cmd.id),
+                          LL2NUM(cmd.int_value), ignored)) {
+          VALUE gm = rb_gv_get("$game_map");
+          if (!NIL_P(gm))
+            SafeRubyCall1(gm, rb_intern("need_refresh="), Qtrue, ignored);
+          status = "Variable[" + std::to_string(cmd.id) + "] = " +
+                   std::to_string(cmd.int_value);
+        }
+        need_refresh = true;
+        break;
+      }
+
+      case urge::ToolboxCommand::Type::kSetGold:
+      case urge::ToolboxCommand::Type::kAddGold: {
+        VALUE party = rb_gv_get("$game_party");
+        VALUE cur = Qnil;
+        if (!NIL_P(party) && SafeRubyCall0(party, rb_intern("gold"), cur) &&
+            RB_INTEGER_TYPE_P(cur)) {
+          const int64_t current_gold = NUM2LL(cur);
+          const int64_t delta = cmd.type == urge::ToolboxCommand::Type::kSetGold
+                                    ? (cmd.int_value - current_gold)
+                                    : cmd.int_value;
+          VALUE ignored = Qnil;
+          if (SafeRubyCall1(party, rb_intern("gain_gold"), LL2NUM(delta),
+                            ignored))
+            status = "Gold updated";
+        }
+        need_refresh = true;
+        break;
+      }
+
+      case urge::ToolboxCommand::Type::kSetNoClip: {
+        VALUE player = rb_gv_get("$game_player");
+        VALUE ignored = Qnil;
+        if (!NIL_P(player) &&
+            SafeRubyCall1(player, rb_intern("through="),
+                          cmd.bool_value ? Qtrue : Qfalse, ignored)) {
+          status = std::string("No-Clip: ") + (cmd.bool_value ? "ON" : "OFF");
+        }
+        need_refresh = true;
+        break;
+      }
+
+      case urge::ToolboxCommand::Type::kOpenSaveMenu: {
+        int state = 0;
+        const char* code =
+            "if defined?(SceneManager) && defined?(Scene_Save)\n"
+            "  SceneManager.call(Scene_Save)\n"
+            "elsif defined?(Scene_Save)\n"
+            "  $scene = Scene_Save.new\n"
+            "end";
+        rb_eval_string_protect(code, &state);
+        if (state) {
+          status = "Save failed: " + RubyExceptionMessage(rb_errinfo());
+          rb_set_errinfo(Qnil);
+        } else {
+          status = "Opened Scene_Save";
+          bridge.RequestCloseOverlay();
+        }
+        need_refresh = true;
+        break;
+      }
+
+      case urge::ToolboxCommand::Type::kHealParty: {
+        int state = 0;
+        const char* code =
+            "if $game_party\n"
+            "  list = $game_party.respond_to?(:members) ? $game_party.members : "
+            "($game_party.respond_to?(:actors) ? $game_party.actors : [])\n"
+            "  list.each { |a| a.recover_all if a && a.respond_to?(:recover_all) }\n"
+            "end";
+        rb_eval_string_protect(code, &state);
+        if (state) {
+          status = "Heal failed: " + RubyExceptionMessage(rb_errinfo());
+          rb_set_errinfo(Qnil);
+        } else {
+          status = "Party fully healed";
+        }
+        need_refresh = true;
+        break;
+      }
+
+      case urge::ToolboxCommand::Type::kEvalRuby: {
+        if (!cmd.text.empty()) {
+          int state = 0;
+          VALUE res = rb_eval_string_protect(cmd.text.c_str(), &state);
+          if (state) {
+            bridge.SetEvalOutput("Error: " + RubyExceptionMessage(rb_errinfo()));
+            rb_set_errinfo(Qnil);
+          } else {
+            bridge.SetEvalOutput("=> " + SafeValueInspect(res));
+          }
+          need_refresh = true;
+        }
+        break;
+      }
+    }
+  }
+
+  if (need_refresh)
+    RefreshToolboxSnapshot(status);
+}
+
+void OnEngineFrame() {
+  SyncNativeMemoryUsage();
+  ProcessToolboxCommands();
+}
+
 VALUE EvaluateScripts(VALUE scripts) {
   for (long i = 0; i < RARRAY_LEN(scripts); ++i) {
     VALUE script = rb_ary_entry(scripts, i);
@@ -306,6 +843,8 @@ VALUE EvaluateScripts(VALUE scripts) {
 }
 
 void RunScripts() {
+  RunPreloadScriptIfConfigured();
+
   VALUE scripts = rb_gv_get("$RGSS_SCRIPTS");
   if (!RB_TYPE_P(scripts, T_ARRAY)) {
     g_loop.failed = true;
@@ -343,7 +882,7 @@ void BindingMain::InitializeInterpreter(urge::ExceptionState& exception_state) {
   LOGGER_INFO("[Ruby] VM ready");
 
   SyncNativeMemoryUsage();
-  urge::Graphics::Get().SetFrameCallback(&SyncNativeMemoryUsage);
+  urge::Graphics::Get().SetFrameCallback(&OnEngineFrame);
 
   rb_enc_set_default_internal(rb_enc_from_encoding(rb_utf8_encoding()));
   rb_enc_set_default_external(rb_enc_from_encoding(rb_utf8_encoding()));
@@ -442,8 +981,21 @@ void BindingMain::InitializeInterpreter(urge::ExceptionState& exception_state) {
       return;
     }
 
+    std::string source(reinterpret_cast<const char*>(buffer.data()),
+                       output_size);
+    if (config.compat.legacy_mode) {
+      VALUE name_val = rb_ary_entry(script, 1);
+      std::string_view name_view =
+          RB_TYPE_P(name_val, T_STRING)
+              ? std::string_view(RSTRING_PTR(name_val),
+                                 static_cast<size_t>(RSTRING_LEN(name_val)))
+              : std::string_view("script");
+      TranscodeLegacyScriptIfNeeded(source, name_view);
+      MigrateRuby18WhenColon(source, name_view);
+    }
+
     VALUE script_str =
-        rb_str_new(reinterpret_cast<const char*>(buffer.data()), output_size);
+        rb_str_new(source.data(), static_cast<long>(source.size()));
     script_str = TagUTF8IfValid(script_str);
     rb_ary_store(script, 2, script_str);
   }

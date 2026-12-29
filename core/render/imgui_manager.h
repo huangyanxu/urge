@@ -30,6 +30,7 @@
 #include "SDL3/SDL_video.h"
 #include <webgpu/webgpu_cpp.h>
 
+#include "core/common/logger.h"
 #include "core/common/object.h"
 #include "core/input/input.h"
 
@@ -45,19 +46,29 @@ class ImGuiManager : public Singleton<ImGuiManager> {
 
   void ProcessEvent(const SDL_Event& event);
   bool WantsGameInputBlocked() const { return settings_visible_; }
+  bool settings_visible() const { return settings_visible_; }
   void SetRenderTargetFormat(wgpu::TextureFormat format);
   void Update();
   void RenderDrawData(wgpu::RenderPassEncoder pass);
+
+  void ShowToast(std::string message, double duration_sec = 2.6);
 
   bool fps_visible() const { return fps_visible_; }
 
  private:
   float U(float value) const { return value * ui_scale_; }
+  const char* Tr(const char* zh, const char* en) const {
+    return use_zh_ ? zh : en;
+  }
+  void RefreshLanguage();
 
+  void BuildHudOverlay();
   void BuildSettingsWindow();
   void BuildKeyboardPanel();
   void BuildGraphicsPanel();
   void BuildAudioPanel();
+  void BuildToolboxPanel();
+  void BuildConsolePanel();
   void BuildEnginePanel();
   void BuildAboutPanel();
   void BuildFPSWindow();
@@ -76,13 +87,39 @@ class ImGuiManager : public Singleton<ImGuiManager> {
   wgpu::TextureFormat render_format_ = wgpu::TextureFormat::Undefined;
   bool settings_visible_ = false;
   bool fps_visible_ = false;
+  bool use_zh_ = false;
   int32_t capture_slot_ = -1;
   std::vector<Input::KeySym> default_bindings_;
   bool defaults_captured_ = false;
   std::vector<std::string> output_devices_;
   bool output_devices_stale_ = true;
+  std::vector<std::string> soundfonts_;
+  bool soundfonts_stale_ = true;
   std::vector<float> fps_samples_;
   float ui_scale_ = 1.0f;
+
+  // Toast notification state.
+  std::string toast_message_;
+  uint64_t toast_expire_ms_ = 0;
+
+  // Player Toolbox UI state.
+  uint64_t last_toolbox_refresh_ms_ = 0;
+  int32_t switch_base_id_ = 1;
+  int32_t variable_base_id_ = 1;
+  int32_t edit_var_id_ = 1;
+  int32_t edit_var_value_ = 0;
+  int32_t edit_gold_value_ = 0;
+  bool gold_initialized_ = false;
+  char ruby_eval_buf_[512] = {};
+
+  // Live Log Console state.
+  std::vector<LogEntry> log_cache_;
+  uint64_t log_cache_serial_ = 0;
+  bool log_show_info_ = true;
+  bool log_show_warn_ = true;
+  bool log_show_error_ = true;
+  bool log_auto_scroll_ = true;
+  char log_filter_buf_[128] = {};
 
   struct FpsWindowGeometry {
     float width = 0.0f;

@@ -25,6 +25,7 @@
 #include <algorithm>
 
 #include "core/audio/audio_service.h"
+#include "core/audio/decoders/decoder.h"
 #include "core/system/config.h"
 
 namespace urge {
@@ -45,6 +46,8 @@ Audio::Audio()
 
   output_device_ = service_->output_device();
   ApplyVolumes();
+  audioformat::SetMIDIGainDb(Config::Get().audio.midi_gain_db);
+  audioformat::SetMIDIReverb(Config::Get().audio.midi_reverb);
 }
 
 Audio::~Audio() = default;
@@ -203,6 +206,43 @@ bool Audio::SetOutputDevice(std::string name) {
 
   Config::Get().audio.output_device = output_device_;
   return true;
+}
+
+void Audio::SetMIDIGainDb(float db) {
+  const float clamped = std::clamp(db, -12.0f, 12.0f);
+  Config::Get().audio.midi_gain_db = clamped;
+  audioformat::SetMIDIGainDb(clamped);
+}
+
+float Audio::midi_gain_db() const {
+  return audioformat::GetMIDIGainDb();
+}
+
+void Audio::SetMIDIReverb(bool enabled) {
+  Config::Get().audio.midi_reverb = enabled;
+  audioformat::SetMIDIReverb(enabled);
+}
+
+bool Audio::midi_reverb() const {
+  return audioformat::GetMIDIReverb();
+}
+
+bool Audio::SetMIDISoundFont(const std::string& path) {
+  if (!service_)
+    return false;
+  if (!service_->SetMIDISoundFont(path))
+    return false;
+  Config::Get().audio.midi_soundfont = path;
+  return true;
+}
+
+std::string Audio::active_midi_soundfont() const {
+  return service_ ? service_->active_midi_soundfont() : std::string();
+}
+
+std::vector<std::string> Audio::AvailableSoundFonts() const {
+  return service_ ? service_->ListAvailableSoundFonts()
+                  : std::vector<std::string>();
 }
 
 void Audio::SetBackgroundPaused(bool paused) {

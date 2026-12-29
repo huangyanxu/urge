@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace platform {
 namespace win32 {
@@ -35,6 +36,14 @@ namespace win32 {
    already converted to the process's code page, and the conversion is lossy for
    anything outside it. */
 std::filesystem::path GetExecutablePath();
+
+// Wide-character process arguments (lossless Unicode paths for drag-and-drop
+// and --game/--ini flags).
+std::vector<std::filesystem::path> GetCommandLineArgs();
+
+// Native Windows folder picker for standalone launcher mode. Returns nullopt
+// if the user cancels the dialog.
+std::optional<std::filesystem::path> PickGameDirectory();
 
 // Keep GUI launches silent, including when a parent supplied standard handles.
 bool InitializeStandardStreams();

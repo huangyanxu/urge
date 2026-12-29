@@ -511,4 +511,10 @@ SDL_IOStream* IOService::OpenWrite(URGE_EXCEPT, const std::string& filename) {
   return stream;
 }
 
+bool IOService::MakeDir(const std::string& dir) {
+  if (dir.empty())
+    return true;
+  return PHYSFS_mkdir(dir.c_str()) != 0;
+}
+
 }

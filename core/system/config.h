@@ -69,6 +69,8 @@ class Config : public Singleton<Config> {
 
   struct {
     bool win_console = false;
+    std::string ui_language;
+    std::string launcher_dir;
   } platform;
 
   struct {
@@ -79,6 +81,8 @@ class Config : public Singleton<Config> {
     int32_t me_volume = 100;
     int32_t se_volume = 100;
     std::string output_device;
+    float midi_gain_db = 0.0f;
+    bool midi_reverb = false;
   } audio;
 
   struct {
@@ -90,6 +94,7 @@ class Config : public Singleton<Config> {
     bool background_running = false;
     ScreenOrientation orientation = ScreenOrientation::kAuto;
     WindowResizable resizable = WindowResizable::kNone;
+    float speed_multiplier = 1.0f;
   } display;
 
   struct {
@@ -104,6 +109,12 @@ class Config : public Singleton<Config> {
     bool disable_f1 = false;
     bool disable_f2 = false;
   } input;
+
+  struct {
+    bool legacy_mode = true;
+    bool win32_safe_shim = true;
+    std::string preload_script;
+  } compat;
 
   std::vector<KeySym> key_bindings;
 
