@@ -93,8 +93,18 @@ void BitmapQueue::WriteTexture(const wgpu::Texture& texture,
                                const glm::ivec2& size,
                                const void* pixels,
                                std::uint32_t bytes_per_row) {
+  WriteTextureRegion(texture, glm::ivec2(0, 0), size, pixels, bytes_per_row);
+}
+
+void BitmapQueue::WriteTextureRegion(const wgpu::Texture& texture,
+                                     const glm::ivec2& origin,
+                                     const glm::ivec2& size,
+                                     const void* pixels,
+                                     std::uint32_t bytes_per_row) {
   wgpu::TexelCopyTextureInfo destination;
   destination.texture = texture;
+  destination.origin.x = static_cast<std::uint32_t>(origin.x);
+  destination.origin.y = static_cast<std::uint32_t>(origin.y);
   wgpu::TexelCopyBufferLayout layout;
   layout.bytesPerRow = bytes_per_row;
   layout.rowsPerImage = size.y;
@@ -310,7 +320,7 @@ void BitmapQueue::SubmitFilter(wgpu::CommandEncoder encoder, Bitmap& target) {
 void BitmapQueue::ApplyHue(Bitmap& target, float hue) {
   Flush();
 
-  const glm::ivec2 size = target.size();
+  const glm::ivec2 size = target.physical_size();
   if (size.x <= 0 || size.y <= 0)
     return;
   EnsureFilterResources(size);
@@ -347,7 +357,7 @@ void BitmapQueue::ApplyHue(Bitmap& target, float hue) {
 void BitmapQueue::ApplyBlur(Bitmap& target) {
   Flush();
 
-  const glm::ivec2 size = target.size();
+  const glm::ivec2 size = target.physical_size();
   if (size.x <= 0 || size.y <= 0)
     return;
   EnsureFilterResources(size);
@@ -384,7 +394,7 @@ void BitmapQueue::ApplyRadialBlur(Bitmap& target,
                                   float division) {
   Flush();
 
-  const glm::ivec2 size = target.size();
+  const glm::ivec2 size = target.physical_size();
   if (size.x <= 0 || size.y <= 0)
     return;
   EnsureFilterResources(size);

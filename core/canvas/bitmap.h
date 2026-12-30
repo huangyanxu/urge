@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -183,6 +184,63 @@ class Bitmap : public Disposable {
       bool clear_depth = true);
 
   glm::ivec2 size() const { return size_; }
+  glm::ivec2 physical_size() const { return physical_size_; }
+  int32_t strip_height() const { return strip_height_; }
+  bool IsFolded() const { return strip_height_ > 0; }
+
+  glm::ivec2 MapLogicalPixel(int32_t x, int32_t y) const {
+    if (strip_height_ <= 0)
+      return {x, y};
+    const int32_t col = y / strip_height_;
+    return {col * size_.x + x, y % strip_height_};
+  }
+
+  RectF MapLogicalTileRect(const RectF& logical) const {
+    if (strip_height_ <= 0)
+      return logical;
+    const int32_t col =
+        std::max<int32_t>(0, static_cast<int32_t>(logical.y) / strip_height_);
+    return RectF(logical.x + static_cast<float>(col * size_.x),
+                 logical.y - static_cast<float>(col * strip_height_),
+                 logical.width, logical.height);
+  }
+
+  // Splits a logical source rect across vertical strips if folded, calling
+  // fn(physical_src_rect, corresponding_dst_rect) for each strip slice.
+  template <typename Fn>
+  void ForEachFoldedSlice(const RectF& logical_src,
+                          const RectF& dst,
+                          Fn&& fn) const {
+    if (strip_height_ <= 0 || logical_src.height <= 0.0f) {
+      fn(logical_src, dst);
+      return;
+    }
+    const float src_top = logical_src.y;
+    const float src_bottom = logical_src.y + logical_src.height;
+    const float inv_h = 1.0f / logical_src.height;
+    const int32_t max_col =
+        std::max<int32_t>(0, (size_.y + strip_height_ - 1) / strip_height_ - 1);
+    float cur_y = src_top;
+    while (cur_y < src_bottom - 1e-4f) {
+      const int32_t col =
+          std::clamp<int32_t>(static_cast<int32_t>(cur_y) / strip_height_, 0,
+                              max_col);
+      const float strip_end = static_cast<float>((col + 1) * strip_height_);
+      const float next_y = std::min(src_bottom, strip_end);
+      const float slice_h = next_y - cur_y;
+      if (slice_h <= 1e-4f)
+        break;
+      const float t0 = (cur_y - src_top) * inv_h;
+      const float t1 = (next_y - src_top) * inv_h;
+      RectF phys_src(logical_src.x + static_cast<float>(col * size_.x),
+                     cur_y - static_cast<float>(col * strip_height_),
+                     logical_src.width, slice_h);
+      RectF sub_dst(dst.x, dst.y + dst.height * t0, dst.width,
+                    dst.height * (t1 - t0));
+      fn(phys_src, sub_dst);
+      cur_y = next_y;
+    }
+  }
 
   // Owned texture payload and CPU readback capacity for native GC accounting.
   std::uint64_t OwnedResourceBytes() const;
@@ -229,6 +287,8 @@ class Bitmap : public Disposable {
   FontRenderer text_renderer_;
 
   glm::ivec2 size_ = glm::ivec2(0);
+  glm::ivec2 physical_size_ = glm::ivec2(0);
+  int32_t strip_height_ = 0;
   wgpu::Texture texture_, depth_stencil_;
   wgpu::TextureView texture_view_, depth_stencil_view_;
 

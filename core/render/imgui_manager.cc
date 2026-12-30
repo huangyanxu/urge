@@ -459,31 +459,27 @@ void ImGuiManager::BuildSettingsWindow() {
   }
 
   if (ImGui::BeginTabBar("##settings_tabs")) {
-    if (ImGui::BeginTabItem(Tr("画面与超分###tab_gfx", "Graphics###tab_gfx"))) {
+    if (ImGui::BeginTabItem(Tr("画面###tab_gfx", "Graphics###tab_gfx"))) {
       BuildGraphicsPanel();
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem(Tr("音频与MIDI###tab_audio", "Audio###tab_audio"))) {
+    if (ImGui::BeginTabItem(Tr("音频###tab_audio", "Audio###tab_audio"))) {
       BuildAudioPanel();
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem(
-            Tr("按键绑定###tab_keys", "Key bindings###tab_keys"))) {
+    if (ImGui::BeginTabItem(Tr("按键###tab_keys", "Keys###tab_keys"))) {
       BuildKeyboardPanel();
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem(
-            Tr("玩家工具箱###tab_tools", "Toolbox###tab_tools"))) {
+    if (ImGui::BeginTabItem(Tr("工具箱###tab_tools", "Toolbox###tab_tools"))) {
       BuildToolboxPanel();
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem(
-            Tr("实时日志###tab_console", "Console###tab_console"))) {
+    if (ImGui::BeginTabItem(Tr("日志###tab_console", "Logs###tab_console"))) {
       BuildConsolePanel();
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem(
-            Tr("引擎与兼容###tab_engine", "Engine###tab_engine"))) {
+    if (ImGui::BeginTabItem(Tr("引擎###tab_engine", "Engine###tab_engine"))) {
       BuildEnginePanel();
       ImGui::EndTabItem();
     }

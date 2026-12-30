@@ -479,8 +479,10 @@ void TilemapXP::ParseTiles(std::vector<TileQuad>* ground,
       const int32_t tile_x = tileset_id % 8;
       const int32_t tile_y = tileset_id / 8;
 
-      const RectF quad_tex(tile_x * tilesize_ + 0.5f, tile_y * tilesize_ + 0.5f,
-                           tilesize_ - 1.0f, tilesize_ - 1.0f);
+      RectF quad_tex(tile_x * tilesize_ + 0.5f, tile_y * tilesize_ + 0.5f,
+                     tilesize_ - 1.0f, tilesize_ - 1.0f);
+      if (tileset_->IsFolded())
+        quad_tex = tileset_->MapLogicalTileRect(quad_tex);
       const RectF quad_pos(x * tilesize_, y * tilesize_, tilesize_, tilesize_);
 
       push_quad(tileset_, target, quad_tex, quad_pos, color);
@@ -515,8 +517,9 @@ void TilemapXP::BuildLayers() {
         continue;
       }
 
-      const glm::vec2 texture_size(static_cast<float>(texture->size().x),
-                                   static_cast<float>(texture->size().y));
+      const glm::vec2 texture_size(
+          static_cast<float>(texture->physical_size().x),
+          static_cast<float>(texture->physical_size().y));
 
       layer->primitive.BeginQuad();
       while (index < quads.size() && quads[index].texture == texture) {

@@ -77,6 +77,11 @@ class BitmapQueue : public Singleton<BitmapQueue> {
                            const glm::ivec2& size,
                            const void* pixels,
                            std::uint32_t bytes_per_row);
+  static void WriteTextureRegion(const wgpu::Texture& texture,
+                                 const glm::ivec2& origin,
+                                 const glm::ivec2& size,
+                                 const void* pixels,
+                                 std::uint32_t bytes_per_row);
   void ResetUploadBudget() { pending_upload_bytes_ = 0; }
 
   // Whole-bitmap filters.  They flush the pending batch, render through a

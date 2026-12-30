@@ -439,23 +439,28 @@ SpriteParam Sprite::MakeParamInternal(const glm::mat4& transform) {
     blend_color = (flash_color.w > blend_color.w ? flash_color : blend_color);
 
   const float texture_height =
-      static_cast<float>(std::max(1, bitmap_->size().y));
+      static_cast<float>(std::max(1, bitmap_->physical_size().y));
   const RectI src = src_rect_->data;
+  const int32_t bush_logical_y = src.y + src.height - bush_depth_;
+  const int32_t bush_phys_y =
+      bitmap_->IsFolded()
+          ? (bush_logical_y % std::max(1, bitmap_->strip_height()))
+          : bush_logical_y;
 
   SpriteParam param;
   param.model_mat = transform;
   param.blend_color = blend_color;
   param.blend_tone = tone_->Normalize();
-  param.bush_depth =
-      static_cast<float>(src.y + src.height - bush_depth_) / texture_height;
+  param.bush_depth = static_cast<float>(bush_phys_y) / texture_height;
   param.bush_opacity = static_cast<float>(bush_opacity_) / 255.0f;
   return param;
 }
 
 PrimitiveEmitter::Slot Sprite::EmitGeometryInternal(
     PrimitiveEmitter& primitive) {
-  const int32_t texture_width = bitmap_->size().x;
-  const int32_t texture_height = bitmap_->size().y;
+  const glm::ivec2 phys = bitmap_->physical_size();
+  const int32_t texture_width = phys.x;
+  const int32_t texture_height = phys.y;
 
   RectI src = ClampSrcRectInternal();
   if (src.width == 0 || src.height == 0)
@@ -467,13 +472,18 @@ PrimitiveEmitter::Slot Sprite::EmitGeometryInternal(
   const glm::vec4 color(static_cast<float>(opacity_) / 255.0f);
 
   if (wave_amp_ == 0) {
-    RectI texcoord = src;
-    if (mirror_)
-      texcoord = RectI(src.x + src.width, src.y, -src.width, src.height);
-
-    primitive.EmitQuad(RectF(0.0f, 0.0f, static_cast<float>(src.width),
-                             static_cast<float>(src.height)),
-                       MakeNorm(RectF(texcoord), texture_size), color);
+    primitive.BeginQuad().Color4f(color);
+    bitmap_->ForEachFoldedSlice(
+        RectF(src),
+        RectF(0.0f, 0.0f, static_cast<float>(src.width),
+              static_cast<float>(src.height)),
+        [&](RectF phys_src, const RectF& sub_dst) {
+          if (mirror_) {
+            phys_src.x += phys_src.width;
+            phys_src.width = -phys_src.width;
+          }
+          primitive.Rect(sub_dst, MakeNorm(phys_src, texture_size));
+        });
   } else {
     const float phase = DegreesToRadians(wave_phase_);
     const float length =
@@ -484,15 +494,20 @@ PrimitiveEmitter::Slot Sprite::EmitGeometryInternal(
           std::sin(phase + (static_cast<float>(block_y) / length) * kPi) *
           static_cast<float>(wave_amp_);
 
-      RectI texcoord(src.x, src.y + block_y, src.width, block_height);
-      if (mirror_)
-        texcoord = RectI(texcoord.x + texcoord.width, texcoord.y,
-                         -texcoord.width, texcoord.height);
-
-      primitive.Rect(RectF(offset, static_cast<float>(block_y),
-                           static_cast<float>(src.width),
-                           static_cast<float>(block_height)),
-                     MakeNorm(RectF(texcoord), texture_size));
+      bitmap_->ForEachFoldedSlice(
+          RectF(static_cast<float>(src.x), static_cast<float>(src.y + block_y),
+                static_cast<float>(src.width),
+                static_cast<float>(block_height)),
+          RectF(offset, static_cast<float>(block_y),
+                static_cast<float>(src.width),
+                static_cast<float>(block_height)),
+          [&](RectF phys_src, const RectF& sub_dst) {
+            if (mirror_) {
+              phys_src.x += phys_src.width;
+              phys_src.width = -phys_src.width;
+            }
+            primitive.Rect(sub_dst, MakeNorm(phys_src, texture_size));
+          });
     };
 
     primitive.BeginQuad().Color4f(color);

@@ -224,8 +224,8 @@ Bitmap::Bitmap(URGE_EXCEPT, RefPtr<Bitmap> other)
   destination.texture = texture();
 
   wgpu::Extent3D copy_size;
-  copy_size.width = other->size().x;
-  copy_size.height = other->size().y;
+  copy_size.width = other->physical_size_.x;
+  copy_size.height = other->physical_size_.y;
 
   encoder.CopyTextureToTexture(&source, &destination, &copy_size);
 
@@ -340,16 +340,23 @@ void Bitmap::StretchBlt(URGE_EXCEPT,
                  static_cast<int32_t>(BLEND_SUBTRACT));
 
   if (src_bitmap.get() != this) {
-    BitmapDraw draw;
-    draw.target = this;
-    draw.source = src_bitmap;
-    draw.rect = RectF(dst_rect->data);
-    draw.texcoord = MakeNorm(src_rect->data, src_bitmap->size_);
-    draw.blend_type = blend_type;
-    draw.colors[0] = draw.colors[1] = draw.colors[2] = draw.colors[3] =
-        glm::vec4(opacity / 255.0f);
+    const glm::vec2 phys_size(
+        static_cast<float>(src_bitmap->physical_size().x),
+        static_cast<float>(src_bitmap->physical_size().y));
+    src_bitmap->ForEachFoldedSlice(
+        RectF(src_rect->data), RectF(dst_rect->data),
+        [&](const RectF& phys_src, const RectF& sub_dst) {
+          BitmapDraw draw;
+          draw.target = this;
+          draw.source = src_bitmap;
+          draw.rect = sub_dst;
+          draw.texcoord = MakeNorm(phys_src, phys_size);
+          draw.blend_type = blend_type;
+          draw.colors[0] = draw.colors[1] = draw.colors[2] = draw.colors[3] =
+              glm::vec4(opacity / 255.0f);
 
-    BitmapQueue::Get().Push(std::move(draw));
+          BitmapQueue::Get().Push(std::move(draw));
+        });
   }
 }
 
@@ -449,6 +456,12 @@ void Bitmap::Clear(URGE_EXCEPT) {
   if (!Disposable::Guard(exception_state))
     return;
 
+  if (IsFolded()) {
+    AcquireHandle();
+    ClearToTransparent();
+    return;
+  }
+
   ClearRect(exception_state, 0, 0, size_.x, size_.y);
 }
 
@@ -479,6 +492,18 @@ RefPtr<Color> Bitmap::GetPixel(URGE_EXCEPT, int32_t x, int32_t y) {
     return MakeRefCounted<Color>();
 
   AcquireHandle();
+
+  if (IsFolded()) {
+    const glm::ivec2 phys = MapLogicalPixel(x, y);
+    const std::vector<std::uint8_t> one =
+        ReadTextureRegion(texture_, phys.x, phys.y, 1, 1);
+    if (one.size() < 4) {
+      exception_state.Throw(ExceptionState::kGPUError, "bitmap readback failed");
+      return {};
+    }
+    const glm::vec4 color = UnpremultiplyColor(one.data());
+    return MakeRefCounted<Color>(color.r, color.g, color.b, color.a);
+  }
 
   if (read_serial_ != content_serial_) {
     const bool promote = probe_serial_ == content_serial_;
@@ -604,13 +629,6 @@ RefPtr<Image> Bitmap::ToImage(URGE_EXCEPT) {
 
   AcquireHandle();
 
-  const std::vector<std::uint8_t> pixels =
-      ReadTextureRegion(texture_, 0, 0, size_.x, size_.y);
-  if (pixels.empty()) {
-    exception_state.Throw(ExceptionState::kGPUError, "bitmap readback failed");
-    return {};
-  }
-
   auto* data = SDL_CreateSurface(size_.x, size_.y, kInternalPixelFormat);
   if (!data) {
     exception_state.Throw(ExceptionState::kRGSSError,
@@ -619,6 +637,40 @@ RefPtr<Image> Bitmap::ToImage(URGE_EXCEPT) {
   }
   auto* target = static_cast<std::uint8_t*>(data->pixels);
   const std::size_t pixel_pitch = static_cast<std::size_t>(size_.x) * 4;
+
+  if (IsFolded()) {
+    const int32_t cols = (size_.y + strip_height_ - 1) / strip_height_;
+    for (int32_t col = 0; col < cols; ++col) {
+      const int32_t y_start = col * strip_height_;
+      const int32_t slice_h = std::min(strip_height_, size_.y - y_start);
+      const std::vector<std::uint8_t> slice_pixels =
+          ReadTextureRegion(texture_, col * size_.x, 0, size_.x, slice_h);
+      if (slice_pixels.empty()) {
+        SDL_DestroySurface(data);
+        exception_state.Throw(ExceptionState::kGPUError,
+                              "bitmap readback failed");
+        return {};
+      }
+      for (int32_t y = 0; y < slice_h; ++y) {
+        std::uint8_t* row =
+            target + static_cast<std::size_t>(y_start + y) * data->pitch;
+        std::memcpy(
+            row, slice_pixels.data() + static_cast<std::size_t>(y) * pixel_pitch,
+            pixel_pitch);
+        UnpremultiplyPixelRow(row, size_.x);
+      }
+    }
+    return MakeRefCounted<Image>(data);
+  }
+
+  const std::vector<std::uint8_t> pixels =
+      ReadTextureRegion(texture_, 0, 0, size_.x, size_.y);
+  if (pixels.empty()) {
+    SDL_DestroySurface(data);
+    exception_state.Throw(ExceptionState::kGPUError, "bitmap readback failed");
+    return {};
+  }
+
   for (int32_t y = 0; y < size_.y; ++y) {
     std::uint8_t* row = target + static_cast<std::size_t>(y) * data->pitch;
     std::memcpy(row, pixels.data() + static_cast<std::size_t>(y) * pixel_pitch,
@@ -657,7 +709,19 @@ void Bitmap::UpdateWithImage(URGE_EXCEPT, RefPtr<Image> image) {
     }
   }
 
-  BitmapQueue::WriteTexture(texture_, size_, pixels.data(), data->pitch);
+  if (IsFolded()) {
+    const int32_t cols = (size_.y + strip_height_ - 1) / strip_height_;
+    for (int32_t col = 0; col < cols; ++col) {
+      const int32_t y_start = col * strip_height_;
+      const int32_t slice_h = std::min(strip_height_, size_.y - y_start);
+      BitmapQueue::WriteTextureRegion(
+          texture_, {col * size_.x, 0}, {size_.x, slice_h},
+          pixels.data() + static_cast<std::size_t>(y_start) * data->pitch,
+          data->pitch);
+    }
+  } else {
+    BitmapQueue::WriteTexture(texture_, size_, pixels.data(), data->pitch);
+  }
   TouchContent();
 }
 
@@ -674,7 +738,20 @@ void Bitmap::UpdateWithPixels(URGE_EXCEPT,
   }
   AcquireHandle();
 
-  BitmapQueue::WriteTexture(texture_, size_, pixels, bytes_per_row);
+  if (IsFolded()) {
+    const auto* raw = static_cast<const std::uint8_t*>(pixels);
+    const int32_t cols = (size_.y + strip_height_ - 1) / strip_height_;
+    for (int32_t col = 0; col < cols; ++col) {
+      const int32_t y_start = col * strip_height_;
+      const int32_t slice_h = std::min(strip_height_, size_.y - y_start);
+      BitmapQueue::WriteTextureRegion(
+          texture_, {col * size_.x, 0}, {size_.x, slice_h},
+          raw + static_cast<std::size_t>(y_start) * bytes_per_row,
+          bytes_per_row);
+    }
+  } else {
+    BitmapQueue::WriteTexture(texture_, size_, pixels, bytes_per_row);
+  }
   TouchContent();
 }
 
@@ -744,7 +821,7 @@ wgpu::RenderPassEncoder Bitmap::BeginRendering(wgpu::CommandEncoder encoder,
 
 std::uint64_t Bitmap::OwnedResourceBytes() const {
   const std::uint64_t texture_bytes =
-      static_cast<std::uint64_t>(size_.x) * size_.y * 4;
+      static_cast<std::uint64_t>(physical_size_.x) * physical_size_.y * 4;
   // Logical payload sizes, not the driver's physical allocation. External GPU
   // wrappers retain their own handles after this Bitmap releases ownership.
   return (texture_ ? texture_bytes : 0) +
@@ -803,12 +880,37 @@ bool Bitmap::CreateResources(URGE_EXCEPT, const glm::ivec2& size) {
                  size.y, size_.x, size_.y);
 
   const auto limit = GPUDevice::Get().max_texture_dimension_2d();
+  physical_size_ = size_;
+  strip_height_ = 0;
+
   if (static_cast<uint32_t>(size_.x) > limit ||
       static_cast<uint32_t>(size_.y) > limit) {
-    exception_state.Throw(ExceptionState::kRGSSError,
-                          "bitmap size {}x{} exceeds GPU texture limit {}x{}.",
-                          size_.x, size_.y, limit, limit);
-    return false;
+    // URGE-Plus: Vertically fold tall bitmaps (e.g. RMXP mega-tilesets like
+    // 256x17536 or 256x32768) into side-by-side columns inside one 2D texture.
+    const int32_t aligned_strip =
+        std::max<int32_t>(32, static_cast<int32_t>((limit / 32) * 32));
+    if (static_cast<uint32_t>(size_.x) <= limit &&
+        size_.y > aligned_strip) {
+      const int32_t cols = (size_.y + aligned_strip - 1) / aligned_strip;
+      const uint64_t folded_width =
+          static_cast<uint64_t>(size_.x) * static_cast<uint64_t>(cols);
+      if (folded_width <= limit) {
+        strip_height_ = aligned_strip;
+        physical_size_ =
+            glm::ivec2(static_cast<int32_t>(folded_width), aligned_strip);
+        LOGGER_INFO(
+            "[URGE+] Folded tall bitmap {}x{} -> {}x{} ({} strips of {}px)",
+            size_.x, size_.y, physical_size_.x, physical_size_.y, cols,
+            strip_height_);
+      }
+    }
+    if (strip_height_ == 0) {
+      exception_state.Throw(
+          ExceptionState::kRGSSError,
+          "bitmap size {}x{} exceeds GPU texture limit {}x{}.", size_.x,
+          size_.y, limit, limit);
+      return false;
+    }
   }
 
   wgpu::TextureDescriptor texture_desc;
@@ -817,8 +919,8 @@ bool Bitmap::CreateResources(URGE_EXCEPT, const glm::ivec2& size) {
                        wgpu::TextureUsage::CopySrc |
                        wgpu::TextureUsage::CopyDst;
   texture_desc.dimension = wgpu::TextureDimension::e2D;
-  texture_desc.size.width = size_.x;
-  texture_desc.size.height = size_.y;
+  texture_desc.size.width = physical_size_.x;
+  texture_desc.size.height = physical_size_.y;
   texture_desc.format = wgpu::TextureFormat::RGBA8Unorm;
   texture_ = g_device.CreateTexture(&texture_desc);
   texture_view_ = texture_.CreateView(nullptr);
@@ -826,16 +928,17 @@ bool Bitmap::CreateResources(URGE_EXCEPT, const glm::ivec2& size) {
   wgpu::TextureDescriptor depth_stencil_desc;
   depth_stencil_desc.usage = wgpu::TextureUsage::RenderAttachment;
   depth_stencil_desc.dimension = wgpu::TextureDimension::e2D;
-  depth_stencil_desc.size.width = size_.x;
-  depth_stencil_desc.size.height = size_.y;
+  depth_stencil_desc.size.width = physical_size_.x;
+  depth_stencil_desc.size.height = physical_size_.y;
   depth_stencil_desc.format = wgpu::TextureFormat::Depth24PlusStencil8;
   depth_stencil_ = g_device.CreateTexture(&depth_stencil_desc);
   depth_stencil_view_ = depth_stencil_.CreateView(nullptr);
 
   SceneData scene_uniform = {};
 
-  scene_uniform.view_proj_mat = glm::ortho(0.0f, static_cast<float>(size_.x),
-                                           static_cast<float>(size_.y), 0.0f);
+  scene_uniform.view_proj_mat = glm::ortho(
+      0.0f, static_cast<float>(physical_size_.x),
+      static_cast<float>(physical_size_.y), 0.0f);
   ObjectData object_uniform = {};
   object_uniform.model_mat = glm::mat4x4(1.0f);
 
@@ -865,7 +968,20 @@ bool Bitmap::CreateResources(URGE_EXCEPT, const glm::ivec2& size) {
 void Bitmap::UploadSurface(SDL_Surface* data) {
   SDL_PremultiplySurfaceAlpha(data, false);
 
-  BitmapQueue::WriteTexture(texture_, size_, data->pixels, data->pitch);
+  if (IsFolded()) {
+    ClearToTransparent();
+    const auto* raw = static_cast<const std::uint8_t*>(data->pixels);
+    const int32_t cols = (size_.y + strip_height_ - 1) / strip_height_;
+    for (int32_t col = 0; col < cols; ++col) {
+      const int32_t y_start = col * strip_height_;
+      const int32_t slice_h = std::min(strip_height_, size_.y - y_start);
+      BitmapQueue::WriteTextureRegion(
+          texture_, {col * size_.x, 0}, {size_.x, slice_h},
+          raw + static_cast<std::size_t>(y_start) * data->pitch, data->pitch);
+    }
+  } else {
+    BitmapQueue::WriteTexture(texture_, size_, data->pixels, data->pitch);
+  }
   TouchContent();
   SDL_DestroySurface(data);
 }
